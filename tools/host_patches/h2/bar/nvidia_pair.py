@@ -2,6 +2,7 @@
 # ABOUTME: Drive two A2000-backed H2 guests concurrently on stock Proxmox QEMU.
 # ABOUTME: Restart one guest while the other keeps submitting checked CUDA work.
 
+import base64
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import hashlib
@@ -17,8 +18,6 @@ import tempfile
 import threading
 import time
 import uuid
-
-from workload_probe import CLOCK_SLEW_LIMIT_NS
 
 from exercise import (
     MODULE, ROOT, boot_nvidia, detach_vm_args, expect_reply, guest, reap_controller, release_trial_vm,
@@ -196,13 +195,33 @@ def clock_offset(vmid):
                     raise RuntimeError(f"VM {vmid} guest agent disconnected during clock calibration")
                 if b"\xff" in reply and json.loads(reply.rsplit(b"\xff", 1)[1]).get("return") == token:
                     break
+            def request(command, arguments):
+                message = {"execute": command, "arguments": arguments}
+                agent.sendall(json.dumps(message).encode() + b"\n")
+                response = json.loads(replies.readline())
+                if "return" not in response:
+                    raise RuntimeError(f"VM {vmid} clock calibration {command}: {response}")
+                return response["return"]
+
             samples = []
             for _ in range(3):
                 before = time.monotonic_ns()
-                agent.sendall(b'{"execute":"guest-get-time"}\n')
-                reply = replies.readline()
-                after = time.monotonic_ns()
-                ticks = json.loads(reply)["return"]
+                process = request("guest-exec", {
+                    "path": "/usr/bin/python3",
+                    "arg": ["-c", "import time; print(time.monotonic_ns())"],
+                    "capture-output": True,
+                })
+                while True:
+                    result = request("guest-exec-status", {"pid": process["pid"]})
+                    after = time.monotonic_ns()
+                    if result["exited"]:
+                        break
+                    if after - before >= 4_000_000_000:
+                        raise RuntimeError(f"VM {vmid} did not return a clock sample")
+                    time.sleep(0.005)
+                if result.get("exitcode") != 0 or result.get("out-truncated"):
+                    raise RuntimeError(f"VM {vmid} clock sample failed: {result}")
+                ticks = int(base64.b64decode(result["out-data"], validate=True))
                 samples.append((before - ticks, after - ticks))
     return min(samples, key=lambda sample: sample[1] - sample[0])
 
@@ -220,8 +239,8 @@ def check_concurrent():
         before = calibration[vmid]
         after = clock_offset(vmid)
         calibration[vmid] = (
-            min(before[0], after[0]) - CLOCK_SLEW_LIMIT_NS,
-            max(before[1], after[1]) + CLOCK_SLEW_LIMIT_NS,
+            min(before[0], after[0]),
+            max(before[1], after[1]),
         )
         print(f"VM {vmid} guest-to-host monotonic offset bounds (ns): {calibration[vmid]}", flush=True)
     for stage in ("cuda", "dma", "nvenc", "nvdec"):

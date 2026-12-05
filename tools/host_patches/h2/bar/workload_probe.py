@@ -9,8 +9,6 @@ import sys
 import tempfile
 import time
 
-CLOCK_SLEW_LIMIT_NS = 20_000_000
-
 REFERENCE = {
     "trial.hevc": "cc1a86e9884f8e45dd25b5e45db1503aedd78a55d46a2b6ff2137748d0a83449",
     "trial.framemd5": "483654b38e72f30df9a9396ade884b7905e6d236cc0bdc2491c7597238f4a1c3",
@@ -35,18 +33,7 @@ def wait_for_stage(start, stage):
         time.sleep(max(0, (start + stage * 15_000_000_000 - time.monotonic_ns()) / 1e9))
 
 
-def clock_anchor():
-    before = time.monotonic_ns()
-    utc = time.time_ns()
-    after = time.monotonic_ns()
-    return utc - (before + after) // 2
-
-
 def main(seed, start, native):
-    anchor = clock_anchor()
-    print(f"Guest UTC anchor (ns): {anchor}", flush=True)
-    if start:
-        start -= anchor
     if not native:
         for name in ("h2-matmul", "h2-big-memcpy"):
             with Path("/home/gputrial/trial", name).open("rb") as binary:
@@ -73,8 +60,6 @@ def main(seed, start, native):
             print(digest, filename, flush=True)
             if not native and digest != expected:
                 raise RuntimeError(f"{filename} differs from the native A2000 control")
-    if not native and abs(clock_anchor() - anchor) > CLOCK_SLEW_LIMIT_NS:
-        raise RuntimeError("Guest UTC changed relative to its monotonic clock during the suite")
     print("Native reference hashes generated" if native else
           "PASS: workload output matches the native checks", flush=True)
 

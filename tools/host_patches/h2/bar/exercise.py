@@ -361,18 +361,12 @@ def run_workloads(vmid, start=0):
     if status.get("exitcode") != 0:
         raise RuntimeError(f"GPU workload VM {vmid} failed: {status}")
     print(status.get("err-data", ""), end="", file=sys.stderr, flush=True)
-    clock_prefix = "Guest UTC anchor (ns): "
-    anchors = [int(line.removeprefix(clock_prefix)) for line in output.splitlines()
-               if line.startswith(clock_prefix)]
-    if len(anchors) != 1:
-        raise RuntimeError(f"Expected exactly one clock anchor in VM {vmid}")
-    anchor = anchors[0]
     intervals = {}
     prefix = "Workload stage: "
     for line in output.splitlines():
         if line.startswith(prefix):
             stage, start, end = line.removeprefix(prefix).split()
-            intervals.setdefault(stage, []).append((anchor + int(start), anchor + int(end)))
+            intervals.setdefault(stage, []).append((int(start), int(end)))
     return intervals
 
 
