@@ -138,7 +138,7 @@ def check_isolation(second):
 
 def survivor_log(vmid):
     result = guest(vmid, "/usr/bin/cat", SURVIVOR_LOG)
-    return result["out-data"].splitlines()
+    return result.get("out-data", "").splitlines()
 
 
 def check_restart(first_vmid, second_vmid, restart):
