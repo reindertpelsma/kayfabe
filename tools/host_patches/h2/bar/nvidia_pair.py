@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import pwd
+import re
 import shutil
 import socket
 import subprocess
@@ -18,8 +19,8 @@ import time
 import uuid
 
 from exercise import (
-    MODULE, ROOT, boot_nvidia, detach_vm_args, expect_reply, guest, reap_controller,
-    remove_device, run, run_workloads, stop_trial_vm, wait_for,
+    MODULE, ROOT, boot_nvidia, detach_vm_args, expect_reply, guest, reap_controller, release_trial_vm,
+    remove_device, run, run_workloads, wait_for,
 )
 
 GPU_VMS = ("9908", "9909")
@@ -71,15 +72,10 @@ def watch_controller(stack, vmid, process):
     stack.callback(finish)
 
 
-def release_vm(vmid, resources):
-    stop_trial_vm(vmid)
-    resources.close()
-
-
 def launch(stack, vmid, controller, user, create, *, isolation=False):
     vm_uuid = config_for(vmid)
     resources = contextlib.ExitStack()
-    stack.callback(release_vm, vmid, resources)
+    stack.callback(release_trial_vm, vmid, resources)
     token = str(uuid.uuid4())
     device = Path("/sys/bus/mdev/devices", token)
     control = Path("/dev", f"{MODULE}-{token}")
@@ -254,6 +250,8 @@ def main():
     args = parser.parse_args()
     if os.getuid() != 0 or socket.gethostname().split(".")[0] != "pve01":
         parser.error("Run as root on pve01")
+    if not re.fullmatch(r"[0-9a-f]{40}", args.revision):
+        parser.error("Give the full Git commit ID for the staged source")
     if not args.controller.is_absolute():
         parser.error("Give the absolute controller executable path")
     if Path("/sys/module", MODULE).exists():
@@ -266,10 +264,12 @@ def main():
     driver = Path("/sys/module/nvidia/version").read_text().strip()
     if driver != "595.91.07":
         parser.error(f"Expected loaded NVIDIA driver 595.91.07, got {driver}")
-    print(f"Kayfabe source revision: {args.revision}; kernel: {os.uname().release}; NVIDIA: {driver}", flush=True)
+    print(f"Staged Kayfabe source revision (operator receipt): {args.revision}; kernel: {os.uname().release}; NVIDIA: {driver}", flush=True)
     print(run("dpkg-query", "-W", "pve-qemu-kvm").strip(), flush=True)
     receipt("controller", args.controller)
     receipt("QEMU", Path("/usr/bin/kvm").resolve())
+    for script in (Path(__file__).resolve(), ROOT / "exercise.py", ROOT / "workload_probe.py"):
+        receipt("runner", script)
     user = pwd.getpwnam("pve-nvgpu-trial")
     module = Path(__file__).resolve().parent / f"{MODULE}.ko"
     with contextlib.ExitStack() as stack:
@@ -279,6 +279,7 @@ def main():
         stack.callback(run, "rmmod", MODULE)
         if args.dkms:
             module = Path(run("modinfo", "-n", MODULE).strip())
+            receipt("DKMS source", Path("/usr/src/kayfabe-h2-bar-0.1.0/kayfabe_h2_bar.c"))
         receipt("DKMS module" if args.dkms else "module", module)
         create, = Path("/sys/devices", MODULE, "mdev_supported_types").glob("*/create")
         first = stack.enter_context(contextlib.ExitStack())

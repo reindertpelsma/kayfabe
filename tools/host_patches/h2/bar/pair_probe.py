@@ -10,20 +10,22 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from exercise import MODULE, exercise, run, wait_for
+from exercise import MODULE, detach_vm_args, exercise, release_trial_vm, remove_device, run, wait_for
 
 def attach(stack, vmid, user, create):
+    resources = contextlib.ExitStack()
+    stack.callback(release_trial_vm, vmid, resources)
     token = str(uuid.uuid4())
     device = Path("/sys/bus/mdev/devices", token)
     control = Path("/dev", f"{MODULE}-{token}")
+    resources.callback(remove_device, device)
     create.write_text(token)
-    stack.callback((device / "remove").write_text, "1")
     wait_for(control.exists, f"control device for {vmid}")
     os.chown(control, user.pw_uid, user.pw_gid)
-    run("qm", "set", vmid, "--args", f"-device vfio-pci,sysfsdev={device},id=h2bar")
-    stack.callback(run, "qm", "set", vmid, "--delete", "args")
+    qemu_arg = f"-device vfio-pci,sysfsdev={device},id=h2bar"
+    resources.callback(detach_vm_args, vmid, qemu_arg)
+    run("qm", "set", vmid, "--args", qemu_arg)
     run("qm", "start", vmid)
-    stack.callback(run, "qm", "stop", vmid)
     wait_for(lambda: run("qm", "guest", "cmd", vmid, "ping", timeout=8) == "",
              f"guest agent for {vmid}", timeout=60)
     return control

@@ -354,6 +354,8 @@ def run_workloads(vmid, start=0):
         return status.get("exited", False)
 
     wait_for(exited, f"GPU workloads in VM {vmid}", timeout=330)
+    if status.get("out-truncated") or status.get("err-truncated"):
+        raise RuntimeError(f"GPU workload output was truncated in VM {vmid}")
     output = status.get("out-data", "")
     print(f"VM {vmid} workloads:\n{output}", end="", flush=True)
     if status.get("exitcode") != 0:
@@ -380,6 +382,11 @@ def stop_trial_vm(vmid):
         run("qm", "stop", vmid)
     if run("qm", "status", vmid).strip() != "status: stopped":
         raise RuntimeError(f"VM {vmid} is still running; preserving its backing resources")
+
+
+def release_trial_vm(vmid, resources):
+    stop_trial_vm(vmid)
+    resources.close()
 
 
 def detach_vm_args(vmid, qemu_arg):

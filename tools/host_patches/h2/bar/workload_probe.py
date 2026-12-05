@@ -35,6 +35,9 @@ def wait_for_stage(start, stage):
 
 def main(seed, start, native):
     if not native:
+        for name in ("h2-matmul", "h2-big-memcpy"):
+            with Path("/home/gputrial/trial", name).open("rb") as binary:
+                print(f"Probe sha256={hashlib.file_digest(binary, 'sha256').hexdigest()} {name}", flush=True)
         wait_for_stage(start, 0)
         run("cuda", "./h2-matmul", seed, cwd="/home/gputrial/trial", repeat=bool(start))
         wait_for_stage(start, 1)
@@ -55,9 +58,10 @@ def main(seed, start, native):
         for filename, expected in REFERENCE.items():
             digest = hashlib.sha256(Path(output, filename).read_bytes()).hexdigest()
             print(digest, filename, flush=True)
-            if digest != expected:
+            if not native and digest != expected:
                 raise RuntimeError(f"{filename} differs from the native A2000 control")
-    print("PASS: workload output matches the native checks", flush=True)
+    print("Native reference hashes generated" if native else
+          "PASS: workload output matches the native checks", flush=True)
 
 
 if __name__ == "__main__":
