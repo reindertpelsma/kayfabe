@@ -6,7 +6,7 @@ This prototype implements the Linux mediated-device option in the
 [H2 design](../../../../docs/design/V3_VFIO_USER_FRONTEND.md). Stock Proxmox
 QEMU attaches the mediated device through VFIO. An unprivileged Kayfabe
 controller supplies the registers, mapped apertures, and MSI-X eventfds.
-Two Linux guests can share one RTX A2000 on the tested Proxmox stack.
+Two Linux guests can share one RTX A2000 or RTX 3080 on the tested Proxmox stack.
 
 The original page-switch test runs separately from the NVIDIA mode. The guest
 continues to read through one mapping while the controller changes pages,
@@ -164,7 +164,7 @@ python3 nvidia_pair.py --dkms --isolation --revision "$revision" /path/to/kf-h2
 ```
 
 Use the revision that staged the controller and module when running outside
-the checkout. The runner prints that revision, controller and module hashes,
+the checkout. For the 3080, add `--gpu-name "NVIDIA GeForce RTX 3080"`. The runner prints that revision, controller and module hashes,
 the packaged QEMU executable and its hash, and the loaded NVIDIA version.
 
 The first run requires distinct GPU UUIDs and checks overlap of paired CUDA,
@@ -287,6 +287,19 @@ checked CUDA and DMA iterations during the 29.3 s restart. VM 9909 passed
 the workloads again after restart. The native control ran FFmpeg
 `7.1.5-0+deb13u1` and the guests ran `7.1.6-0+deb13u1`. Both produced the
 reference hashes.
+
+The RTX 3080 run at `084b4558` used the same host, packaged QEMU, kernel,
+and NVIDIA driver. The native 3080 reproduced all three HEVC hashes. Both
+guests passed the CUDA, 64 MiB DMA, and HEVC checks. The minimum command
+overlaps were 1.436 s for CUDA, 0.571 s for DMA, 2.281 s for NVENC, and
+1.567 s for NVDEC. The survivor completed 17 iterations during a 29.0 s
+peer restart. The restarted guest passed the full workload again.
+
+The first 3080 attempt exposed an Ampere Falcon start race. A 1–1.2 ms
+controller receive delay reproduced the guest reading the old halt bit
+before the shadow published WPR2. H2 now masks the stale bit while the
+start is queued. The start write remains asynchronous. The guest
+initialized with the fix under the same controller delay.
 
 Secure Boot enforcement and production performance remain untested.
 
