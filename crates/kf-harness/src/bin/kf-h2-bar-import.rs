@@ -1,12 +1,18 @@
 //! ABOUTME: Expose one NVIDIA framebuffer page to the experimental H2 BAR.
 //! ABOUTME: Drop the source mapping on request to test kernel revocation.
 
+use std::ffi::CString;
+
 use kf_host::HostRm;
 use kf_linux_raw::{CachePolicy, CharDevice, DevDir, HostOffset, HostPageSize};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    let [control_name] = args.as_slice() else {
+        return Err("usage: kf-h2-bar-import CONTROL_DEVICE_NAME".into());
+    };
     let dev = DevDir::open(c"/dev")?;
-    let control = CharDevice::openat(&dev, c"kayfabe_h2_bar")?;
+    let control = CharDevice::openat(&dev, &CString::new(control_name.as_str())?)?;
     let rm = HostRm::open(&dev, kf_harness::gate_gpu(), &kf_chip::choose_host_classes)
         .map_err(|error| error.to_string())?;
     let bytes = 64 << 10;

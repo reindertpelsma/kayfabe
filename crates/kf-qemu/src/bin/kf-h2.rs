@@ -1,18 +1,28 @@
 //! ABOUTME: Open the Kayfabe GPU device for a standalone H2 controller.
-//! ABOUTME: Report the PCI identity and BAR layout for the mediated device.
+//! ABOUTME: Derive the mediated-device layout and attach Kayfabe interrupt sources.
 
-use kf_qemu::device::{Config, Device, UNMAPPED_READS_ZERO_DEFAULT};
+use std::ffi::CString;
+
+use kf_linux_raw::{CharDevice, DevDir, ioctl};
+use kf_qemu::device::{Config, Device, MSIX_VECTORS, UNMAPPED_READS_ZERO_DEFAULT};
 
 const MIB: u64 = 1024 * 1024;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    let [mode, minor, driver, vm_id] = args.as_slice() else {
-        return Err("Usage: kf-h2 --describe GPU_MINOR GUEST_DRIVER VM_UUID".into());
+    let (minor, driver, vm_id, control) = match args.as_slice() {
+        [mode, minor, driver, vm_id] if mode == "--describe" => (minor, driver, vm_id, None),
+        [mode, minor, driver, vm_id, control] if mode == "--bind-irqs" => {
+            (minor, driver, vm_id, Some(control.as_str()))
+        }
+        _ => {
+            return Err(concat!(
+                "Usage: kf-h2 --describe GPU_MINOR GUEST_DRIVER VM_UUID\n",
+                "       kf-h2 --bind-irqs GPU_MINOR GUEST_DRIVER VM_UUID CONTROL_DEVICE_NAME",
+            )
+            .into());
+        }
     };
-    if mode != "--describe" || driver.is_empty() || vm_id.is_empty() {
-        return Err("Expected --describe and a nonempty guest driver and VM identity".into());
-    }
 
     let config = Config {
         gpu_minor: minor.parse()?,
@@ -36,6 +46,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         unmapped_reads_zero: UNMAPPED_READS_ZERO_DEFAULT,
     };
     let device = Device::realize(&config)?;
+    let result = if let Some(control) = control {
+        bind_irqs(&device, control)
+    } else {
+        describe(&device, &config);
+        Ok(())
+    };
+    device.stop();
+    result
+}
+
+fn describe(device: &Device, config: &Config) {
     let pci = device.identity.pci;
     println!(
         "PCI {:04x}:{:04x} subsystem {:04x}:{:04x} class {:06x} revision {:02x}",
@@ -49,6 +70,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for region in layout.regions {
         println!("{region:?}");
     }
-    device.stop();
+}
+
+fn bind_irqs(device: &Device, control_name: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let dev = DevDir::open(c"/dev")?;
+    let control = CharDevice::openat(&dev, &CString::new(control_name)?)?;
+    let mut binding = [0; 8];
+    let request = ioctl::write(b'K', 0x22, binding.len())?;
+    for vector in 0..MSIX_VECTORS {
+        let fd = device
+            .irq_fd(vector)
+            .ok_or("Missing Kayfabe interrupt source")?;
+        binding[..4].copy_from_slice(&u32::try_from(vector)?.to_ne_bytes());
+        binding[4..].copy_from_slice(&fd.to_ne_bytes());
+        control.ioctl(request, &mut binding, &mut [])?;
+    }
+    println!("bound {MSIX_VECTORS} Kayfabe interrupt eventfds");
+    std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink())?;
     Ok(())
 }

@@ -11,7 +11,7 @@ exits, and restarts.
 The module allocates three pages and exposes a read-only 4 KiB BAR1 on x86.
 Two pages carry fixed test bytes. The third is the zero-filled scratch page.
 The controller can select either test page by writing one byte to
-`/dev/kayfabe_h2_bar`. Its file descriptor closes on exit, which selects the
+`/dev/kayfabe_h2_bar-<mdev-uuid>`. Its file descriptor closes on exit, which selects the
 scratch page. The kernel owns all three pages for the device's lifetime.
 
 The VFIO device inode gives the module an address space scoped to this single
@@ -38,6 +38,36 @@ loads the module temporarily and starts the VM with the packaged QEMU
 unloads the module on exit. The runner verifies that the guest observed
 `scratch, a, b, a, scratch, b, scratch` in one mapping. It also checks that an
 invalid page selector fails and that the kernel reported no VFIO BAR reads.
+
+## Verify interrupt delivery
+
+Run `python3 exercise.py --vmid 9908 --irq` with guest kernel headers and
+a compiler installed. The runner builds a guest test module that allocates
+two MSI-X vectors. The unprivileged controller binds one eventfd per
+vector and signals them separately. The runner checks both guest counters
+and confirms that the guest can free the vectors.
+
+## Verify two mediated devices
+
+Run `python3 pair_probe.py` as root on pve01 with stopped trial VMs 9908
+and 9909. Each mediated device gets a UUID-specific control endpoint.
+The runner starts both guests, exercises their BAR1 mappings concurrently,
+removes the first device, and repeats the sequence on the surviving guest.
+The test uses kernel-owned pages and verifies independent mapping state
+and teardown. Each run stops both guests and unloads the module.
+
+## Derive the NVIDIA device layout
+
+Build `cargo build -p kf-qemu --bin kf-h2` and run
+`kf-h2 --describe 0 595.91.07 <vm-uuid>` as the trial user on the GPU host.
+The controller starts Kayfabe's existing device core, reserves the 1536 MiB
+trial framebuffer and prints the PCI identity and BAR regions it derives
+from the host. The command exits after reporting the layout. On the A2000
+it reported PCI ID `10de:2531` and BAR apertures of 16, 128 and 32 MiB.
+The mediated device still exposes the synthetic probe layout.
+Run `kf-h2 --bind-irqs 0 595.91.07 <vm-uuid> <control-device-name>` to bind
+the device core's MSI-X eventfds to that mediated device until standard
+input closes.
 
 ## Install on a Proxmox test host
 
@@ -109,5 +139,6 @@ question in `docs/design/V3_VFIO_USER_FRONTEND.md` §2 option 0.
 The DKMS build on the same kernel reproduced the BAR transitions, DMA
 round trip, anonymous RAM refusal, NVIDIA page alias and revocation, and
 trapped doorbells. DKMS signed the module with the host's existing key
-and `modprobe` loaded it. NVIDIA device emulation, interrupts, concurrent
-guests, and booting with Secure Boot enforcement remain untested.
+and `modprobe` loaded it. NVIDIA device emulation, interrupts raised by a
+Kayfabe workload, concurrent guest GPU work, and booting with Secure Boot
+enforcement remain untested.

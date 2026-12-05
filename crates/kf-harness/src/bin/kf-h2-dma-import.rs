@@ -1,6 +1,8 @@
 //! ABOUTME: Test Kayfabe's NVIDIA RM import of one VFIO-pinned guest RAM page.
 //! ABOUTME: Release the RM object before closing the experiment's VFIO page lease.
 
+use std::ffi::CString;
+
 use kf_host::HostRm;
 use kf_linux_raw::{
     Backing, CachePolicy, CharDevice, DevDir, HostOffset, HostPageSize, HostProt, MappedRegion,
@@ -8,14 +10,13 @@ use kf_linux_raw::{
 };
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut args = std::env::args().skip(1);
-    let address = args.next().ok_or("usage: kf-h2-dma-import IOVA_HEX")?;
-    if args.next().is_some() {
-        return Err("usage: kf-h2-dma-import IOVA_HEX".into());
-    }
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    let [control_name, address] = args.as_slice() else {
+        return Err("usage: kf-h2-dma-import CONTROL_DEVICE_NAME IOVA_HEX".into());
+    };
     let iova = u64::from_str_radix(address.trim_start_matches("0x"), 16)?;
     let dev = DevDir::open(c"/dev")?;
-    let control = CharDevice::openat(&dev, c"kayfabe_h2_bar")?;
+    let control = CharDevice::openat(&dev, &CString::new(control_name.as_str())?)?;
     let mut page_address = iova.to_ne_bytes();
     let pin = ioctl::write(b'K', 0x20, page_address.len())?;
     control.ioctl(pin, &mut page_address, &mut [])?;

@@ -7,6 +7,7 @@
 #include <linux/iommu.h>
 #include <linux/mdev.h>
 #include <linux/miscdevice.h>
+#include <linux/eventfd.h>
 #include <linux/mm.h>
 #include <linux/mmu_notifier.h>
 #include <linux/module.h>
@@ -15,18 +16,30 @@
 #include <linux/srcu.h>
 #include <linux/uaccess.h>
 #include <linux/unaligned.h>
+#include <linux/uuid.h>
 #include <linux/vfio.h>
 
 #define H2_NAME "kayfabe_h2_bar"
+#define H2_DEVICE_COUNT 2
 #define H2_DEVICE_ID 0xf2a0
 #define H2_BAR_OFFSET PAGE_SIZE
 #define H2_DOORBELL_OFFSET (2 * PAGE_SIZE)
+#define H2_MSIX_OFFSET (3 * PAGE_SIZE)
+#define H2_MSIX_CAP 0x40
+#define H2_MSIX_VECTORS 32
+#define H2_MSIX_SIZE (2 * PAGE_SIZE)
+#define H2_BIND_IRQ _IOW('K', 0x22, struct h2_irq_binding)
 #define H2_PAGES 4
 #define H2_DOORBELL_PAGE 3
 #define H2_PIN_DMA_PAGE _IOW('K', 0x20, __u64)
 #define H2_MAP_GPU_PAGE _IOW('K', 0x21, __u64)
 #define H2_NVIDIA_MAJOR 195
 #define H2_NVIDIA_CTL_MINOR 255
+
+struct h2_irq_binding {
+	__u32 vector;
+	__s32 fd;
+};
 
 struct h2_gpu_view {
 	struct mmu_interval_notifier interval;
@@ -40,8 +53,13 @@ struct h2_gpu_view {
 struct h2_bar {
 	struct vfio_device vdev;
 	struct miscdevice control;
+	char control_name[sizeof(H2_NAME) + UUID_STRING_LEN + 1];
 	struct mutex control_lock;
 	struct mutex config_lock;
+	struct mutex irq_lock;
+	struct eventfd_ctx *irqs[H2_MSIX_VECTORS];
+	struct virqfd *irq_sources[H2_MSIX_VECTORS];
+	unsigned long irq_bindings;
 	struct srcu_struct bar_srcu;
 	struct page *pages[H2_PAGES];
 	struct page __rcu *bar_page;
@@ -60,7 +78,7 @@ struct h2_bar {
 	u8 config[PCI_CFG_SPACE_SIZE];
 };
 
-static atomic_t available = ATOMIC_INIT(1);
+static atomic_t available = ATOMIC_INIT(H2_DEVICE_COUNT);
 static bool mapped_doorbell;
 module_param(mapped_doorbell, bool, 0400);
 
@@ -335,6 +353,51 @@ static int h2_control_open(struct inode *inode, struct file *file)
 	return ret;
 }
 
+static void h2_notify_irq(void *opaque, void *data)
+{
+	struct h2_bar *bar = opaque;
+	unsigned long vector = (unsigned long)data;
+
+	mutex_lock(&bar->irq_lock);
+	if (bar->irqs[vector])
+		eventfd_signal(bar->irqs[vector]);
+	mutex_unlock(&bar->irq_lock);
+}
+
+static void h2_clear_irq_sources(struct h2_bar *bar)
+{
+	unsigned long vector;
+
+	for_each_set_bit(vector, &bar->irq_bindings, H2_MSIX_VECTORS)
+		vfio_virqfd_disable(&bar->irq_sources[vector]);
+	bar->irq_bindings = 0;
+}
+
+static int h2_bind_irq(struct h2_bar *bar, void __user *user)
+{
+	struct h2_irq_binding binding;
+	int ret;
+
+	if (copy_from_user(&binding, user, sizeof(binding)))
+		return -EFAULT;
+	if (binding.vector >= H2_MSIX_VECTORS)
+		return -EINVAL;
+
+	mutex_lock(&bar->control_lock);
+	if (bar->removed) {
+		ret = -ENODEV;
+	} else {
+		/* A work item signals the output outside the source's eventfd wake. */
+		ret = vfio_virqfd_enable(bar, NULL, h2_notify_irq,
+					 (void *)(unsigned long)binding.vector,
+					 &bar->irq_sources[binding.vector], binding.fd);
+		if (!ret)
+			__set_bit(binding.vector, &bar->irq_bindings);
+	}
+	mutex_unlock(&bar->control_lock);
+	return ret;
+}
+
 static long h2_control_ioctl(struct file *file, unsigned int cmd,
 			    unsigned long arg)
 {
@@ -343,6 +406,8 @@ static long h2_control_ioctl(struct file *file, unsigned int cmd,
 	u64 iova;
 	int ret;
 
+	if (cmd == H2_BIND_IRQ)
+		return h2_bind_irq(bar, (void __user *)arg);
 	if (cmd != H2_PIN_DMA_PAGE && cmd != H2_MAP_GPU_PAGE)
 		return -ENOTTY;
 	if (get_user(iova, (__u64 __user *)arg))
@@ -419,6 +484,7 @@ static int h2_control_release(struct inode *inode, struct file *file)
 	struct h2_bar *bar = file->private_data;
 
 	mutex_lock(&bar->control_lock);
+	h2_clear_irq_sources(bar);
 	h2_revoke_dma(bar);
 	if (!bar->removed)
 		h2_select_page(bar, 0);
@@ -436,6 +502,12 @@ static const struct file_operations h2_control_ops = {
 	.mmap = h2_control_mmap,
 	.release = h2_control_release,
 };
+
+static bool h2_msix_access(loff_t pos, size_t count)
+{
+	return pos >= H2_MSIX_OFFSET && pos < H2_MSIX_OFFSET + H2_MSIX_SIZE &&
+		count <= H2_MSIX_OFFSET + H2_MSIX_SIZE - pos;
+}
 
 static ssize_t h2_read(struct vfio_device *vdev, char __user *buf,
 		       size_t count, loff_t *pos)
@@ -468,6 +540,13 @@ static ssize_t h2_read(struct vfio_device *vdev, char __user *buf,
 		return ret;
 	}
 
+	if (h2_msix_access(*pos, count)) {
+		if (clear_user(buf, count))
+			return -EFAULT;
+		*pos += count;
+		return count;
+	}
+
 	mutex_lock(&bar->config_lock);
 	ret = simple_read_from_buffer(buf, count, pos, bar->config,
 				      sizeof(bar->config));
@@ -497,6 +576,11 @@ static ssize_t h2_write(struct vfio_device *vdev, const char __user *buf,
 		*pos += sizeof(value);
 		return sizeof(value);
 	}
+	if (h2_msix_access(*pos, count)) {
+		/* QEMU owns the guest MSI-X table and pending bits. */
+		*pos += count;
+		return count;
+	}
 	if (*pos < 0 || *pos >= sizeof(data) || count > sizeof(data) - *pos)
 		return -EINVAL;
 	if (copy_from_user(data, buf, count))
@@ -506,7 +590,8 @@ static ssize_t h2_write(struct vfio_device *vdev, const char __user *buf,
 	for (i = 0; i < count; i++) {
 		offset = *pos + i;
 		if ((offset >= PCI_COMMAND && offset < PCI_COMMAND + 2) ||
-		    (offset >= PCI_BASE_ADDRESS_0 && offset < PCI_BASE_ADDRESS_1 + 4))
+		    (offset >= PCI_BASE_ADDRESS_0 && offset < PCI_BASE_ADDRESS_1 + 4) ||
+		    (offset >= PCI_BASE_ADDRESS_5 && offset < PCI_BASE_ADDRESS_5 + 4))
 			bar->config[offset] = data[i];
 	}
 	put_unaligned_le16(get_unaligned_le16(bar->config + PCI_COMMAND) &
@@ -516,9 +601,87 @@ static ssize_t h2_write(struct vfio_device *vdev, const char __user *buf,
 	put_unaligned_le32(addr & PAGE_MASK, bar->config + PCI_BASE_ADDRESS_0);
 	addr = get_unaligned_le32(bar->config + PCI_BASE_ADDRESS_1);
 	put_unaligned_le32(addr & PAGE_MASK, bar->config + PCI_BASE_ADDRESS_1);
+	addr = get_unaligned_le32(bar->config + PCI_BASE_ADDRESS_5);
+	put_unaligned_le32(addr & ~(H2_MSIX_SIZE - 1), bar->config + PCI_BASE_ADDRESS_5);
 	mutex_unlock(&bar->config_lock);
 	*pos += count;
 	return count;
+}
+
+static void h2_clear_irqs(struct h2_bar *bar)
+{
+	unsigned int i;
+
+	mutex_lock(&bar->irq_lock);
+	for (i = 0; i < H2_MSIX_VECTORS; i++) {
+		if (bar->irqs[i])
+			eventfd_ctx_put(bar->irqs[i]);
+		bar->irqs[i] = NULL;
+	}
+	mutex_unlock(&bar->irq_lock);
+}
+
+static void h2_vfio_close(struct vfio_device *vdev)
+{
+	struct h2_bar *bar = to_h2_bar(vdev);
+
+	mutex_lock(&bar->control_lock);
+	h2_clear_irqs(bar);
+	h2_clear_irq_sources(bar);
+	mutex_unlock(&bar->control_lock);
+}
+
+static int h2_set_irqs(struct h2_bar *bar, void __user *user)
+{
+	struct eventfd_ctx *events[H2_MSIX_VECTORS] = {};
+	struct vfio_irq_set request;
+	s32 fds[H2_MSIX_VECTORS];
+	size_t size;
+	unsigned int i;
+	int ret;
+
+	if (copy_from_user(&request, user, sizeof(request)))
+		return -EFAULT;
+	if (request.index != VFIO_PCI_MSIX_IRQ_INDEX)
+		return -EINVAL;
+	ret = vfio_set_irqs_validate_and_prepare(&request, H2_MSIX_VECTORS,
+						VFIO_PCI_NUM_IRQS, &size);
+	if (ret)
+		return ret;
+
+	if (request.flags == (VFIO_IRQ_SET_DATA_NONE | VFIO_IRQ_SET_ACTION_TRIGGER) &&
+	    !request.start && !request.count) {
+		h2_clear_irqs(bar);
+		return 0;
+	}
+	if (request.flags != (VFIO_IRQ_SET_DATA_EVENTFD | VFIO_IRQ_SET_ACTION_TRIGGER))
+		return -EINVAL;
+	if (copy_from_user(fds, user + sizeof(request), size))
+		return -EFAULT;
+
+	for (i = 0; i < request.count; i++) {
+		if (fds[i] == -1)
+			continue;
+		events[i] = eventfd_ctx_fdget(fds[i]);
+		if (IS_ERR(events[i])) {
+			ret = PTR_ERR(events[i]);
+			while (i)
+				if (events[--i])
+					eventfd_ctx_put(events[i]);
+			return ret;
+		}
+	}
+
+	mutex_lock(&bar->irq_lock);
+	for (i = 0; i < request.count; i++) {
+		struct eventfd_ctx *old = bar->irqs[request.start + i];
+
+		bar->irqs[request.start + i] = events[i];
+		if (old)
+			eventfd_ctx_put(old);
+	}
+	mutex_unlock(&bar->irq_lock);
+	return 0;
 }
 
 static long h2_ioctl(struct vfio_device *vdev, unsigned int cmd,
@@ -543,6 +706,8 @@ static long h2_ioctl(struct vfio_device *vdev, unsigned int cmd,
 		info.num_irqs = VFIO_PCI_NUM_IRQS;
 		return copy_to_user(user, &info, size) ? -EFAULT : 0;
 	}
+	case VFIO_DEVICE_SET_IRQS:
+		return h2_set_irqs(to_h2_bar(vdev), user);
 	case VFIO_DEVICE_GET_IRQ_INFO: {
 		struct vfio_irq_info info;
 
@@ -552,6 +717,10 @@ static long h2_ioctl(struct vfio_device *vdev, unsigned int cmd,
 			return -EINVAL;
 		info.flags = 0;
 		info.count = 0;
+		if (info.index == VFIO_PCI_MSIX_IRQ_INDEX) {
+			info.flags = VFIO_IRQ_INFO_EVENTFD | VFIO_IRQ_INFO_NORESIZE;
+			info.count = H2_MSIX_VECTORS;
+		}
 		return copy_to_user(user, &info, sizeof(info)) ? -EFAULT : 0;
 	}
 	default:
@@ -582,6 +751,10 @@ static int h2_region_info(struct vfio_device *vdev,
 		info->flags = VFIO_REGION_INFO_FLAG_READ | VFIO_REGION_INFO_FLAG_MMAP;
 		info->size = PAGE_SIZE;
 		info->offset = H2_BAR_OFFSET;
+	} else if (info->index == VFIO_PCI_BAR5_REGION_INDEX) {
+		info->flags = VFIO_REGION_INFO_FLAG_READ | VFIO_REGION_INFO_FLAG_WRITE;
+		info->size = H2_MSIX_SIZE;
+		info->offset = H2_MSIX_OFFSET;
 	}
 	return 0;
 }
@@ -606,9 +779,16 @@ static int h2_vfio_init(struct vfio_device *vdev)
 	RCU_INIT_POINTER(bar->bar_page, bar->pages[0]);
 	mutex_init(&bar->control_lock);
 	mutex_init(&bar->config_lock);
+	mutex_init(&bar->irq_lock);
 	put_unaligned_le16(PCI_VENDOR_ID_REDHAT, bar->config + PCI_VENDOR_ID);
 	put_unaligned_le16(H2_DEVICE_ID, bar->config + PCI_DEVICE_ID);
 	put_unaligned_le16(PCI_CLASS_OTHERS, bar->config + PCI_CLASS_DEVICE);
+	put_unaligned_le16(PCI_STATUS_CAP_LIST, bar->config + PCI_STATUS);
+	bar->config[PCI_CAPABILITY_LIST] = H2_MSIX_CAP;
+	bar->config[H2_MSIX_CAP + PCI_CAP_LIST_ID] = PCI_CAP_ID_MSIX;
+	put_unaligned_le16(H2_MSIX_VECTORS - 1, bar->config + H2_MSIX_CAP + PCI_MSIX_FLAGS);
+	put_unaligned_le32(5, bar->config + H2_MSIX_CAP + PCI_MSIX_TABLE);
+	put_unaligned_le32(PAGE_SIZE | 5, bar->config + H2_MSIX_CAP + PCI_MSIX_PBA);
 	return 0;
 
 free_pages:
@@ -631,6 +811,7 @@ static void h2_vfio_release(struct vfio_device *vdev)
 static const struct vfio_device_ops h2_vfio_ops = {
 	.init = h2_vfio_init,
 	.release = h2_vfio_release,
+	.close_device = h2_vfio_close,
 	.ioctl = h2_ioctl,
 	.read = h2_read,
 	.write = h2_write,
@@ -659,9 +840,11 @@ static int h2_probe(struct mdev_device *mdev)
 	if (ret)
 		goto put_vfio;
 
+	snprintf(bar->control_name, sizeof(bar->control_name), "%s-%s",
+		 H2_NAME, dev_name(&mdev->dev));
 	bar->control = (struct miscdevice) {
 		.minor = MISC_DYNAMIC_MINOR,
-		.name = H2_NAME,
+		.name = bar->control_name,
 		.fops = &h2_control_ops,
 		.mode = 0600,
 		.parent = &mdev->dev,
@@ -688,6 +871,7 @@ static void h2_remove(struct mdev_device *mdev)
 
 	misc_deregister(&bar->control);
 	mutex_lock(&bar->control_lock);
+	h2_clear_irq_sources(bar);
 	h2_revoke_dma(bar);
 	h2_select_page(bar, 0);
 	bar->removed = true;
