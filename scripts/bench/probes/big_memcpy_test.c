@@ -31,16 +31,7 @@ int main(int argc, char **argv) {
 
     uint8_t *h_src = malloc(sz);
     uint8_t *h_dst = calloc(1, sz);
-#ifdef KAYFABE_H2_PROBE
-    uint64_t seed = argc > 2 ? strtoull(argv[2], NULL, 10) : 0;
-    for (size_t i = 0; i < sz; i += sizeof(uint64_t)) {
-        /* Distinct words at every offset and in each concurrent guest. */
-        uint64_t word = ((uint64_t)i ^ (seed << 32)) * UINT64_C(11400714819323198485);
-        memcpy(h_src + i, &word, sizeof(word));
-    }
-#else
     for (size_t i = 0; i < sz; i++) h_src[i] = (uint8_t)(i * 31 + 7);
-#endif
 
     CUdeviceptr d_ptr;
     r = cuMemAlloc(&d_ptr, sz); if (r) { printf("alloc=%d\n", r); return 2; }

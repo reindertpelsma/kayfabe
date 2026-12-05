@@ -142,12 +142,12 @@ that version. The guest also needs Python 3, `pciutils`, and FFmpeg with
 `hevc_nvenc` and CUDA hardware decoding. The runner records the FFmpeg builds on the host and guests. The output
 hashes must agree even when package revisions differ.
 
-Copy the two source files in [the benchmark probes](../../../../scripts/bench/probes/)
-to `/home/gputrial/trial` in each guest. Build them there with a C compiler.
+Copy `h2_matmul_test.c` and `h2_big_memcpy_test.c` from this directory to
+`/home/gputrial/trial` in each guest. Build them there with a C compiler.
 
 ```sh
-cc -O2 -DKAYFABE_H2_PROBE -o h2-matmul matmul_test.c -ldl -lm
-cc -O2 -DKAYFABE_H2_PROBE -o h2-big-memcpy big_memcpy_test.c -ldl -lm
+cc -O2 -o h2-matmul h2_matmul_test.c -ldl -lm
+cc -O2 -o h2-big-memcpy h2_big_memcpy_test.c -ldl -lm
 ```
 
 On the host, run `cargo build -p kf-qemu --bin kf-h2` from the
