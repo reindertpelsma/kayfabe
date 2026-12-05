@@ -278,14 +278,15 @@ concurrently from a fresh DKMS install, with 12.15 seconds of workload
 overlap. The surviving guest passed 15 CUDA and DMA iterations during
 the 27.3-second peer restart. The second guest then passed all workloads again.
 The independent PRAMIN, BAR1, and BAR2 markers also passed after peer teardown.
-The hardened acceptance at `767fb7da` used the same host, kernel, QEMU and
+The hardened acceptance at `c87eee95` used the same host, kernel, QEMU and
 NVIDIA versions. Both guests passed the full matrix check, byte-exact DMA,
 and the three HEVC hashes. The individual command interval overlaps were
-at least 1.137 s for CUDA, 0.751 s for DMA, 2.756 s for NVENC, and 1.918 s for
-NVDEC after accounting for clock sampling. VM 9908 completed 14 checked CUDA
-and DMA iterations during the 28.6 s restart. VM 9909 passed the workloads
-again after restart. The native control ran FFmpeg `7.1.5-0+deb13u1` and the
-guests ran `7.1.6-0+deb13u1`. Both produced the reference hashes.
+at least 1.674 s for CUDA, 0.982 s for DMA, 5.566 s for NVENC, and 2.427 s for
+NVDEC after accounting for monotonic clock sampling. VM 9908 completed 14
+checked CUDA and DMA iterations during the 29.3 s restart. VM 9909 passed
+the workloads again after restart. The native control ran FFmpeg
+`7.1.5-0+deb13u1` and the guests ran `7.1.6-0+deb13u1`. Both produced the
+reference hashes.
 
 Secure Boot enforcement and production performance remain untested.
 
