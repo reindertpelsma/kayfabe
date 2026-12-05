@@ -39,9 +39,31 @@ unloads the module on exit. The runner verifies that the guest observed
 `scratch, a, b, a, scratch, b, scratch` in one mapping. It also checks that an
 invalid page selector fails and that the kernel reported no VFIO BAR reads.
 
-This experiment covers mapped BAR replacement and controller exit with
-kernel-owned test pages. GPU DMA import, NVIDIA device emulation, doorbell
-delivery, and DKMS packaging belong to later H2 work.
+## Install on a Proxmox test host
+
+With DKMS and the running kernel's headers installed, run these commands as
+root from this directory.
+
+```sh
+install -d /usr/src/kayfabe-h2-bar-0.1.0
+install -m 0644 Makefile dkms.conf kayfabe_h2_bar.c /usr/src/kayfabe-h2-bar-0.1.0/
+dkms install kayfabe-h2-bar/0.1.0 -k "$(uname -r)"
+modinfo -n kayfabe_h2_bar
+python3 exercise.py --vmid 9908 --dkms
+```
+
+The runner loads the installed module with `modprobe`, creates an mdev
+under `/sys/devices/kayfabe_h2_bar/mdev_supported_types`, and attaches it
+with `qm set 9908 --args "-device vfio-pci,sysfsdev=/sys/bus/mdev/devices/<uuid>,id=h2bar"`.
+The virtual parent has no physical PCI address for Proxmox's `hostpci`
+discovery. Use a stopped test VM with no existing custom QEMU arguments.
+The runner removes its VM argument and mdev and unloads the module after
+each test. The DMA test uses `--dma --shared-ram` for the memfd backend.
+
+After unloading, remove the DKMS registration and installed module with
+`dkms remove kayfabe-h2-bar/0.1.0 --all`. Remove the staged source directory
+`/usr/src/kayfabe-h2-bar-0.1.0` if you no longer need it. Secure Boot
+requires a signature that the host trusts.
 
 ## Results on pve01, 2026-12-05
 
@@ -53,18 +75,21 @@ question in `docs/design/V3_VFIO_USER_FRONTEND.md` §2 option 0.
    while the controller switched the backing page (`scratch, a, b, a,
    scratch, b, scratch`), including on controller exit. The module reported no
    VFIO BAR reads, so no guest access used the slow path.
-2. **Mapped doorbell (question 3): PASS with a finding.** Stock QEMU sent no
-   `VFIO_DEVICE_IOEVENTFD` request for the mdev BAR. All 4096 guest doorbell
-   writes reached the controller through one mapped page instead. An
-   unmodified QEMU therefore delivers mdev doorbells by polling a mapped
-   page, not by ioeventfd.
+2. **Trapped doorbell (question 3): PASS.** Stock QEMU sent no
+   `VFIO_DEVICE_IOEVENTFD` request for the mdev BAR. All 4096 guest writes took
+   the VFIO write path through QEMU. The optional `--mapped-doorbell` mode
+   failed twice with the DKMS build. A trace confirmed that QEMU registered
+   the read-only BAR0 host mapping as a KVM slot with flags `0x0`. QEMU
+   reported `kvm run failed Bad address` before the probe could record any
+   doorbell accesses. A controller polling a writable doorbell page remains
+   unproven.
 3. **VFIO DMA import (question 1): PASS for file-backed guest pages.** The
    module pinned one guest page by IOVA with `vfio_pin_pages`. The
    unprivileged controller mapped it, an unprivileged CUDA client registered
-   it, and the GPU wrote 4096 bytes that the guest verified. Guest anonymous
-   pages are rejected on purpose (question 4): inserting them into the
-   controller mapping would give an unprivileged process access it does not
-   already own. The guard refused the anonymous page in a negative test.
+   it, and the GPU wrote 4096 bytes that the guest verified. The anonymous guest RAM
+   test returned EOPNOTSUPP. This probe authorizes DMA import through the
+   VFIO mapping and access to the controller device. The backing type
+   check alone does not establish page ownership.
 4. **NVIDIA device page aliasing: PASS.** The controller mapped one page of
    its own RM device-local allocation write-combined, filled it with a
    pattern, and published the PFN into the same guest BAR1 mapping through
@@ -73,5 +98,8 @@ question in `docs/design/V3_VFIO_USER_FRONTEND.md` §2 option 0.
    from the whole page through the unmodified QEMU mapping, and returned to
    the scratch page after the controller dropped the source mapping.
 
-Not yet covered: NVIDIA device emulation, interrupts, DKMS packaging, and
-Secure Boot signing.
+The DKMS build on the same kernel reproduced the BAR transitions, DMA
+round trip, anonymous RAM refusal, NVIDIA page alias and revocation, and
+trapped doorbells. DKMS signed the module with the host's existing key
+and `modprobe` loaded it. NVIDIA device emulation, interrupts, concurrent
+guests, and booting with Secure Boot enforcement remain untested.

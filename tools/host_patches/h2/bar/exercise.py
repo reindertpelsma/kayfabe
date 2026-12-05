@@ -235,6 +235,7 @@ def main():
     mode.add_argument("--mapped-doorbell", action="store_true")
     mode.add_argument("--gpu-bar-probe", type=Path)
     parser.add_argument("--shared-ram", action="store_true")
+    parser.add_argument("--dkms", action="store_true", help="Load the installed module")
     parser.add_argument("--rm-probe", type=Path)
     args = parser.parse_args()
     if args.rm_probe is not None and (not args.dma or not args.rm_probe.is_absolute()):
@@ -275,7 +276,10 @@ def main():
         run("modprobe", "mdev")
         run("modprobe", "vfio_iommu_type1")
         module_args = ["mapped_doorbell=1"] if args.mapped_doorbell else []
-        run("insmod", str(ROOT / f"{MODULE}.ko"), *module_args)
+        if args.dkms:
+            run("modprobe", MODULE, *module_args)
+        else:
+            run("insmod", str(ROOT / f"{MODULE}.ko"), *module_args)
         installed = True
         create = list(types.glob("*/create"))
         if len(create) != 1:
