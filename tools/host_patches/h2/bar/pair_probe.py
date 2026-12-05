@@ -10,7 +10,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from exercise import MODULE, detach_vm_args, exercise, release_trial_vm, remove_device, run, wait_for
+from exercise import MODULE, detach_vm_args, exercise, release_trial_vm, remove_device, run, unload_trial_module, wait_for
 
 def attach(stack, vmid, user, create):
     resources = contextlib.ExitStack()
@@ -48,8 +48,8 @@ def main():
     with contextlib.ExitStack() as outer:
         run("modprobe", "mdev")
         run("modprobe", "vfio_iommu_type1")
+        outer.callback(unload_trial_module)
         run("insmod", f"./{MODULE}.ko")
-        outer.callback(run, "rmmod", MODULE)
         create, = Path("/sys/devices", MODULE, "mdev_supported_types").glob("*/create")
         first = outer.enter_context(contextlib.ExitStack())
         second = outer.enter_context(contextlib.ExitStack())

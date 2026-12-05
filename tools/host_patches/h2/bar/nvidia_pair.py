@@ -18,9 +18,11 @@ import threading
 import time
 import uuid
 
+from workload_probe import CLOCK_SLEW_LIMIT_NS
+
 from exercise import (
     MODULE, ROOT, boot_nvidia, detach_vm_args, expect_reply, guest, reap_controller, release_trial_vm,
-    remove_device, run, run_workloads, wait_for,
+    remove_device, run, run_workloads, unload_trial_module, wait_for,
 )
 
 GPU_VMS = ("9908", "9909")
@@ -217,7 +219,10 @@ def check_concurrent():
     for vmid in GPU_VMS:
         before = calibration[vmid]
         after = clock_offset(vmid)
-        calibration[vmid] = min(before[0], after[0]), max(before[1], after[1])
+        calibration[vmid] = (
+            min(before[0], after[0]) - CLOCK_SLEW_LIMIT_NS,
+            max(before[1], after[1]) + CLOCK_SLEW_LIMIT_NS,
+        )
         print(f"VM {vmid} guest-to-host monotonic offset bounds (ns): {calibration[vmid]}", flush=True)
     for stage in ("cuda", "dma", "nvenc", "nvdec"):
         first, second = (points[stage] for points in stages)
@@ -268,15 +273,15 @@ def main():
     print(run("dpkg-query", "-W", "pve-qemu-kvm").strip(), flush=True)
     receipt("controller", args.controller)
     receipt("QEMU", Path("/usr/bin/kvm").resolve())
-    for script in (Path(__file__).resolve(), ROOT / "exercise.py", ROOT / "workload_probe.py"):
+    for script in (Path(__file__).resolve(), ROOT / "exercise.py", ROOT / "workload_probe.py", ROOT / "window_probe.py"):
         receipt("runner", script)
     user = pwd.getpwnam("pve-nvgpu-trial")
     module = Path(__file__).resolve().parent / f"{MODULE}.ko"
     with contextlib.ExitStack() as stack:
         run("modprobe", "mdev")
         run("modprobe", "vfio_iommu_type1")
+        stack.callback(unload_trial_module)
         run(*(["modprobe", MODULE] if args.dkms else ["insmod", str(module)]), "register_bytes=16777216")
-        stack.callback(run, "rmmod", MODULE)
         if args.dkms:
             module = Path(run("modinfo", "-n", MODULE).strip())
             receipt("DKMS source", Path("/usr/src/kayfabe-h2-bar-0.1.0/kayfabe_h2_bar.c"))

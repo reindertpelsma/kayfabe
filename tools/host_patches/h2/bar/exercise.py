@@ -361,12 +361,18 @@ def run_workloads(vmid, start=0):
     if status.get("exitcode") != 0:
         raise RuntimeError(f"GPU workload VM {vmid} failed: {status}")
     print(status.get("err-data", ""), end="", file=sys.stderr, flush=True)
+    clock_prefix = "Guest UTC anchor (ns): "
+    anchors = [int(line.removeprefix(clock_prefix)) for line in output.splitlines()
+               if line.startswith(clock_prefix)]
+    if len(anchors) != 1:
+        raise RuntimeError(f"Expected exactly one clock anchor in VM {vmid}")
+    anchor = anchors[0]
     intervals = {}
     prefix = "Workload stage: "
     for line in output.splitlines():
         if line.startswith(prefix):
             stage, start, end = line.removeprefix(prefix).split()
-            intervals.setdefault(stage, []).append((int(start), int(end)))
+            intervals.setdefault(stage, []).append((anchor + int(start), anchor + int(end)))
     return intervals
 
 
@@ -382,6 +388,11 @@ def stop_trial_vm(vmid):
         run("qm", "stop", vmid)
     if run("qm", "status", vmid).strip() != "status: stopped":
         raise RuntimeError(f"VM {vmid} is still running; preserving its backing resources")
+
+
+def unload_trial_module():
+    if (Path("/sys/module") / MODULE).exists():
+        run("rmmod", MODULE)
 
 
 def release_trial_vm(vmid, resources):
@@ -513,11 +524,11 @@ def main():
         module_args = ["mapped_doorbell=1"] if args.mapped_doorbell else []
         if args.register_probe:
             module_args.append("register_bytes=16777216")
+        installed = True
         if args.dkms:
             run("modprobe", MODULE, *module_args)
         else:
             run("insmod", str(ROOT / f"{MODULE}.ko"), *module_args)
-        installed = True
         create = list(types.glob("*/create"))
         if len(create) != 1:
             raise RuntimeError(f"Expected a single H2 mdev type, found {create}")
@@ -601,7 +612,7 @@ def main():
                 if ram_directory is not None:
                     cleanup.callback(shutil.rmtree, ram_directory)
                 if installed:
-                    cleanup.callback(run, "rmmod", MODULE)
+                    cleanup.callback(unload_trial_module)
                 cleanup.callback(remove_device, device)
                 if configured:
                     cleanup.callback(detach_vm_args, vmid, qemu_arg)
