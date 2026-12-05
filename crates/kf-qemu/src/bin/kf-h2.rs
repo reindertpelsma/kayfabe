@@ -13,19 +13,33 @@ const MIB: u64 = 1024 * 1024;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    let (minor, driver, vm_id, control, serve) = match args.as_slice() {
-        [mode, minor, driver, vm_id] if mode == "--describe" => (minor, driver, vm_id, None, false),
+    let (minor, driver, vm_id, control, serve, ram) = match args.as_slice() {
+        [mode, minor, driver, vm_id] if mode == "--describe" => {
+            (minor, driver, vm_id, None, false, None)
+        }
         [mode, minor, driver, vm_id, control] if mode == "--bind-irqs" => {
-            (minor, driver, vm_id, Some(control.as_str()), false)
+            (minor, driver, vm_id, Some(control.as_str()), false, None)
         }
         [mode, minor, driver, vm_id, control] if mode == "--serve-registers" => {
-            (minor, driver, vm_id, Some(control.as_str()), true)
+            (minor, driver, vm_id, Some(control.as_str()), true, None)
+        }
+        [mode, minor, driver, vm_id, control, backing, low_bytes]
+            if mode == "--serve-registers" =>
+        {
+            (
+                minor,
+                driver,
+                vm_id,
+                Some(control.as_str()),
+                true,
+                Some((std::path::Path::new(backing), low_bytes.parse()?)),
+            )
         }
         _ => {
             return Err(concat!(
                 "Usage: kf-h2 --describe GPU_MINOR GUEST_DRIVER VM_UUID\n",
                 "       kf-h2 --bind-irqs GPU_MINOR GUEST_DRIVER VM_UUID CONTROL_DEVICE_NAME\n",
-                "       kf-h2 --serve-registers GPU_MINOR GUEST_DRIVER VM_UUID CONTROL_DEVICE_NAME",
+                "       kf-h2 --serve-registers GPU_MINOR GUEST_DRIVER VM_UUID CONTROL_DEVICE_NAME [RAM_FILE LOW_RAM_BYTES]",
             )
             .into());
         }
@@ -58,7 +72,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let control = CharDevice::openat(&dev, &CString::new(name)?)?;
         bind_irqs(&device, &control)?;
         if serve {
-            return register_unsafe::serve(device, control);
+            return register_unsafe::serve(device, control, ram);
         }
         println!("bound {MSIX_VECTORS} Kayfabe interrupt eventfds");
         std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink())

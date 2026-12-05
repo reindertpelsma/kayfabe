@@ -16,6 +16,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 
@@ -313,7 +314,9 @@ def main():
     mode.add_argument("--doorbell", action="store_true")
     mode.add_argument("--mapped-doorbell", action="store_true")
     mode.add_argument("--gpu-bar-probe", type=Path)
-    parser.add_argument("--shared-ram", action="store_true")
+    ram = parser.add_mutually_exclusive_group()
+    ram.add_argument("--shared-ram", action="store_true")
+    ram.add_argument("--shared-file-ram", action="store_true")
     parser.add_argument("--dkms", action="store_true", help="Load the installed module")
     parser.add_argument("--rm-probe", type=Path)
     args = parser.parse_args()
@@ -323,6 +326,8 @@ def main():
         parser.error("--gpu-bar-probe requires an absolute executable path")
     if args.register_probe is not None and not args.register_probe.is_absolute():
         parser.error("--register-probe requires an absolute executable path")
+    if args.shared_file_ram and not args.register_probe:
+        parser.error("--shared-file-ram requires --register-probe")
     vmid = args.vmid
     if os.getuid() != 0 or socket.gethostname().split(".")[0] != "pve01":
         parser.error("Run as root on pve01")
@@ -352,11 +357,29 @@ def main():
         )
     registers = None
     registers_exit = None
+    ram_directory = None
+    ram_args = []
     installed = False
     configured = False
     started = False
     since = datetime.now().isoformat(sep=" ", timespec="seconds")
     try:
+        if args.shared_file_ram:
+            if "machine: q35" not in config or "memory: 4096" not in config:
+                raise RuntimeError("Expected the trial Q35 guest with 4096 MiB")
+            memory, = [line.removeprefix("memory: ") for line in config if line.startswith("memory: ")]
+            ram_directory = tempfile.TemporaryDirectory(prefix="kayfabe-h2-ram-", dir="/dev/shm")
+            os.chmod(ram_directory.name, 0o711)
+            backing = Path(ram_directory.name, "guest-ram")
+            backing.touch(mode=0o600, exist_ok=False)
+            os.truncate(backing, int(memory) * (1 << 20))
+            os.chown(backing, user.pw_uid, user.pw_gid)
+            qemu_arg += (
+                f" -object memory-backend-file,id=h2ram,mem-path={backing},"
+                f"size={int(memory)}M,share=on"
+                " -machine memory-backend=h2ram,max-ram-below-4g=2G"
+            )
+            ram_args = [str(backing), str(2 << 30)]
         run("modprobe", "mdev")
         run("modprobe", "vfio_iommu_type1")
         module_args = ["mapped_doorbell=1"] if args.mapped_doorbell else []
@@ -379,7 +402,7 @@ def main():
             vm_uuid = identity.removeprefix("smbios1: uuid=").split(",")[0]
             registers = subprocess.Popen(
                 [str(args.register_probe), "--serve-registers", "0", "595.91.07",
-                 vm_uuid, control.name],
+                 vm_uuid, control.name, *ram_args],
                 user=user.pw_uid, group=user.pw_gid, extra_groups=[],
                 stdout=subprocess.PIPE, text=True,
             )
@@ -448,6 +471,8 @@ def main():
             (device / "remove").write_text("1")
         if installed:
             run("rmmod", MODULE)
+        if ram_directory is not None:
+            ram_directory.cleanup()
         if installed:
             events = run("journalctl", "-k", "--since", since, "--grep", MODULE, "--no-pager")
             print(events, end="", flush=True)

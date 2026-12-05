@@ -1,12 +1,22 @@
 //! ABOUTME: Serve H2 trapped BAR0 accesses using the Kayfabe device's register model.
 //! ABOUTME: Keep the kernel shadow mapping alive through the device's lifetime.
 
+use std::fs::OpenOptions;
 use std::io::Read;
+use std::os::fd::{AsFd, AsRawFd};
+use std::path::Path;
 
 use kf_linux_raw::{Backing, CachePolicy, CharDevice, HostPageSize, HostProt, MappedRegion, ioctl};
-use kf_qemu::{device::Device, raw_unsafe::RawRegion};
+use kf_qemu::{
+    device::Device,
+    raw_unsafe::{BackendFd, RawRegion},
+};
 
-pub(super) fn serve(device: Device, control: CharDevice) -> Result<(), Box<dyn std::error::Error>> {
+pub(super) fn serve(
+    device: Device,
+    control: CharDevice,
+    ram: Option<(&Path, u64)>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let bytes = device.identity.bar0_bytes;
     let shadow = MappedRegion::map(
         Backing::DeviceFile {
@@ -24,6 +34,9 @@ pub(super) fn serve(device: Device, control: CharDevice) -> Result<(), Box<dyn s
     // The kernel publishes reads from the same backing while the controller holds the FD.
     device.attach_shadow(0, unsafe { RawRegion::adopt(span.as_ptr(), span.len()) });
     device.seal_shadow();
+    let _ram = ram
+        .map(|(path, low)| GuestRam::open(&device, path, low))
+        .transpose()?;
 
     let mut setup = [0; 44];
     setup[..4].copy_from_slice(&u32::try_from(bytes)?.to_ne_bytes());
@@ -43,6 +56,60 @@ pub(super) fn serve(device: Device, control: CharDevice) -> Result<(), Box<dyn s
     );
     device.stop();
     result
+}
+
+struct GuestRam<'a> {
+    device: &'a Device,
+    blocks: Vec<(u64, MappedRegion)>,
+}
+
+impl<'a> GuestRam<'a> {
+    fn open(device: &'a Device, path: &Path, low: u64) -> Result<Self, Box<dyn std::error::Error>> {
+        const ABOVE_4G: u64 = 1 << 32;
+        let file = OpenOptions::new().read(true).write(true).open(path)?;
+        let metadata = file.metadata()?;
+        let bytes = metadata.len();
+        if !metadata.is_file() || low == 0 || low > ABOVE_4G || low > bytes {
+            return Err("Invalid Q35 guest RAM file or low RAM size".into());
+        }
+        let page = HostPageSize::query();
+        // SAFETY: the borrowed fd remains open through adoption, which duplicates it.
+        let backing = unsafe { BackendFd::adopt(file.as_raw_fd()) }
+            .ok_or("Could not adopt the guest RAM file")?;
+        let mut ram = GuestRam {
+            device,
+            blocks: Vec::new(),
+        };
+        for (gpa, offset, len) in [(0, 0, low), (ABOVE_4G, low, bytes - low)] {
+            if len == 0 {
+                continue;
+            }
+            let view = MappedRegion::map(
+                Backing::SharedFile {
+                    fd: file.as_fd(),
+                    offset,
+                },
+                len,
+                HostProt::ReadWrite,
+                CachePolicy::WriteBack,
+                page,
+            )?;
+            let span = view.host_span();
+            // SAFETY: GuestRam unregisters all its blocks in Drop before dropping these maps.
+            let region = unsafe { RawRegion::adopt(span.as_ptr(), span.len()) };
+            device.ram_add(gpa, region, Some(backing.clone()), offset);
+            ram.blocks.push((gpa, view));
+        }
+        Ok(ram)
+    }
+}
+
+impl Drop for GuestRam<'_> {
+    fn drop(&mut self) {
+        for (gpa, _) in &self.blocks {
+            self.device.ram_del(*gpa);
+        }
+    }
 }
 
 fn forward_writes(
