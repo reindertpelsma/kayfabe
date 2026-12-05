@@ -1,0 +1,241 @@
+#!/usr/bin/env python3
+# ABOUTME: Exercise H2 BAR mappings through a disposable Proxmox-managed Linux VM.
+# ABOUTME: Tear down the experiment device, module, and temporary QEMU argument.
+import argparse
+import contextlib
+from datetime import datetime
+import json
+import os
+from pathlib import Path
+import pwd
+import re
+import select
+import signal
+import socket
+import subprocess
+import sys
+import time
+import uuid
+
+MODULE = "kayfabe_h2_bar"
+ROOT = Path(__file__).resolve().parent
+CONTROL = Path("/dev", MODULE)
+PROGRESS = "/run/kayfabe-h2-progress"
+CONTROLLER = """
+import errno
+import os
+import sys
+
+with open(sys.argv[1], "wb", buffering=0) as device:
+    print(f"controller uid={os.getuid()}", flush=True)
+    for line in sys.stdin:
+        if len(line.strip()) != 1:
+            raise ValueError("Expected a single slot command")
+        try:
+            device.write(line.strip().encode("ascii"))
+            print("selected", line.strip(), flush=True)
+        except OSError as error:
+            if error.errno != errno.EINVAL or line.strip() != "3":
+                raise
+            print("rejected invalid slot", flush=True)
+"""
+
+
+def run(*args, input=None, timeout=45):
+    result = subprocess.run(
+        args, input=input, capture_output=True, text=True, timeout=timeout
+    )
+    if result.returncode:
+        raise RuntimeError(f"{args}: {result.stderr.strip() or result.stdout.strip()}")
+    return result.stdout
+
+
+def guest(vmid, *args, script=None, async_=False):
+    command = ["qm", "guest", "exec", vmid]
+    if script is not None:
+        command += ["--pass-stdin", "1"]
+    if async_:
+        command += ["--synchronous", "0"]
+    result = json.loads(run(*command, "--", *args, input=script))
+    if not async_ and result.get("exitcode") != 0:
+        raise RuntimeError(f"Guest command {args}: {result}")
+    return result
+
+
+def wait_for(check, description, timeout=35):
+    deadline = time.monotonic() + timeout
+    last_error = ""
+    while time.monotonic() < deadline:
+        try:
+            if check():
+                return
+        except (RuntimeError, subprocess.TimeoutExpired) as error:
+            last_error = str(error)
+        time.sleep(0.3)
+    raise RuntimeError(f"Timed out waiting for {description}. {last_error}")
+
+
+def read_progress(vmid):
+    return guest(vmid, "/usr/bin/cat", PROGRESS).get("out-data", "").splitlines()
+
+
+def expect(vmid, step, page):
+    marker = f"{step} {page}"
+    wait_for(
+        lambda: marker in read_progress(vmid),
+        f"guest to observe {marker}",
+        timeout=20,
+    )
+    print(f"guest observed {marker}", flush=True)
+
+
+@contextlib.contextmanager
+def controller(user):
+    with subprocess.Popen(
+        [sys.executable, "-u", "-c", CONTROLLER, str(CONTROL)],
+        user=user.pw_uid,
+        group=user.pw_gid,
+        extra_groups=[],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    ) as process:
+        try:
+            expect_reply(process, f"controller uid={user.pw_uid}")
+            yield process
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=15)
+
+
+def expect_reply(process, expected):
+    ready, _, _ = select.select([process.stdout], [], [], 15)
+    reply = process.stdout.readline().strip() if ready else ""
+    if reply != expected:
+        raise RuntimeError(f"Expected controller reply {expected!r}, got {reply!r}")
+    print(reply, flush=True)
+
+
+def choose(process, slot, expect_rejection=False):
+    process.stdin.write(f"{slot}\n")
+    process.stdin.flush()
+    expect_reply(
+        process, "rejected invalid slot" if expect_rejection else f"selected {slot}"
+    )
+
+
+def exercise(vmid, user):
+    sequence = ("scratch", "a", "b", "a", "scratch", "b", "scratch")
+    result = guest(
+        vmid, "/usr/bin/bash", "-c",
+        f'exec /usr/bin/python3 - "$@" > {PROGRESS}',
+        "h2-probe", *sequence,
+        script=(ROOT / "probe.py").read_text(), async_=True,
+    )
+    pid = str(result["pid"])
+    expect(vmid, 1, "scratch")
+    with controller(user) as first:
+        for step, slot, page in ((2, 1, "a"), (3, 2, "b"), (4, 1, "a")):
+            choose(first, slot)
+            expect(vmid, step, page)
+        choose(first, 3, expect_rejection=True)
+        first.kill()
+        if first.wait(timeout=15) != -signal.SIGKILL:
+            raise RuntimeError("The first controller did not exit with SIGKILL")
+        print("first controller killed", flush=True)
+        expect(vmid, 5, "scratch")
+
+    with controller(user) as second:
+        choose(second, 2)
+        expect(vmid, 6, "b")
+        second.stdin.close()
+        if second.wait(timeout=15):
+            raise RuntimeError("The second controller did not exit cleanly")
+        expect(vmid, 7, "scratch")
+
+    result = json.loads(run("qm", "guest", "exec-status", vmid, pid))
+    if not result.get("exited") or result.get("exitcode") != 0:
+        raise RuntimeError(f"Guest probe failed: {result}")
+    if read_progress(vmid) != [f"{i} {page}" for i, page in enumerate(sequence, 1)]:
+        raise RuntimeError("Guest probe recorded an unexpected transition")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--vmid", required=True, choices=("9908",))
+    args = parser.parse_args()
+    vmid = args.vmid
+    if os.getuid() != 0 or socket.gethostname().split(".")[0] != "pve01":
+        parser.error("Run as root on pve01")
+
+    config = run("qm", "config", vmid).splitlines()
+    if (
+        "name: gpu-trial-9908" not in config
+        or "tags: agents" not in config
+        or any(line.startswith(("args:", "hostpci")) for line in config)
+        or run("qm", "status", vmid).strip() != "status: stopped"
+    ):
+        parser.error("Expected the stopped, unmodified GPU test guest 9908")
+    if CONTROL.exists() or Path("/sys/module", MODULE).exists():
+        parser.error("An H2 prototype instance is already present")
+
+    user = pwd.getpwnam("pve-nvgpu-trial")
+    device_name = str(uuid.uuid4())
+    device = Path("/sys/bus/mdev/devices", device_name)
+    types = Path("/sys/devices", MODULE, "mdev_supported_types")
+    qemu_arg = f"-device vfio-pci,sysfsdev={device},id=h2bar"
+    installed = False
+    configured = False
+    started = False
+    since = datetime.now().isoformat(sep=" ", timespec="seconds")
+    try:
+        run("modprobe", "mdev")
+        run("modprobe", "vfio_iommu_type1")
+        run("insmod", str(ROOT / f"{MODULE}.ko"))
+        installed = True
+        create = list(types.glob("*/create"))
+        if len(create) != 1:
+            raise RuntimeError(f"Expected a single H2 mdev type, found {create}")
+        create[0].write_text(device_name)
+        wait_for(CONTROL.exists, "the H2 control device", timeout=10)
+        os.chown(CONTROL, user.pw_uid, user.pw_gid)
+        print(f"mdev {device_name}", flush=True)
+        run("qm", "set", vmid, "--args", qemu_arg)
+        configured = True
+        started = True
+        run("qm", "start", vmid)
+        qemu_pid = Path(f"/run/qemu-server/{vmid}.pid").read_text().strip()
+        qemu = Path(f"/proc/{qemu_pid}/exe").resolve()
+        if qemu != Path("/usr/bin/kvm").resolve():
+            raise RuntimeError(f"Unexpected QEMU executable {qemu}")
+        print(f"VM {vmid} packaged QEMU {qemu}", flush=True)
+        wait_for(lambda: run("qm", "guest", "cmd", vmid, "ping", timeout=8) == "",
+                 "guest agent", timeout=60)
+        exercise(vmid, user)
+    finally:
+        if started and run("qm", "status", vmid).strip() != "status: stopped":
+            try:
+                run("qm", "shutdown", vmid, "--timeout", "25", timeout=32)
+            except (RuntimeError, subprocess.TimeoutExpired):
+                run("qm", "stop", vmid)
+        if configured:
+            if f"args: {qemu_arg}" not in run("qm", "config", vmid).splitlines():
+                raise RuntimeError("Trial QEMU argument changed during the test")
+            run("qm", "set", vmid, "--delete", "args")
+        if device.exists():
+            (device / "remove").write_text("1")
+        if installed:
+            run("rmmod", MODULE)
+        if installed:
+            events = run("journalctl", "-k", "--since", since, "--grep", MODULE, "--no-pager")
+            print(events, end="", flush=True)
+    counters = re.findall(r"slot=\d+ faults=(\d+) bar_reads=(\d+)", events)
+    if not counters or int(counters[-1][0]) < 7 or int(counters[-1][1]) != 0:
+        raise RuntimeError("Expected at least seven faults and zero VFIO BAR reads")
+    print("PASS: stock QEMU remapped a live guest BAR and recovered from controller exit",
+          flush=True)
+
+
+if __name__ == "__main__":
+    main()
