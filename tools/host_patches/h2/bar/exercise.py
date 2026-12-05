@@ -364,7 +364,7 @@ def run_workloads(vmid, start=0):
     for line in output.splitlines():
         if line.startswith(prefix):
             stage, start, end = line.removeprefix(prefix).split()
-            intervals[stage] = (int(start), int(end))
+            intervals.setdefault(stage, []).append((int(start), int(end)))
     return intervals
 
 

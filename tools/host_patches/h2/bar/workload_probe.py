@@ -16,11 +16,16 @@ REFERENCE = {
 }
 
 
-def run(stage, *command, cwd=None):
+def run(stage, *command, cwd=None, repeat=False):
     print("Running", *command, flush=True)
-    started = time.monotonic_ns()
-    subprocess.run(["timeout", "-k", "5", "60", *command], cwd=cwd, check=True)
-    print(f"Workload stage: {stage} {started} {time.monotonic_ns()}", flush=True)
+    deadline = time.monotonic_ns() + (7_000_000_000 if repeat else 0)
+    while True:
+        started = time.monotonic_ns()
+        subprocess.run(["timeout", "-k", "5", "60", *command], cwd=cwd, check=True)
+        finished = time.monotonic_ns()
+        print(f"Workload stage: {stage} {started} {finished}", flush=True)
+        if finished >= deadline:
+            break
 
 
 def wait_for_stage(start, stage):
@@ -31,22 +36,22 @@ def wait_for_stage(start, stage):
 def main(seed, start, native):
     if not native:
         wait_for_stage(start, 0)
-        run("cuda", "./h2-matmul", seed, cwd="/home/gputrial/trial")
+        run("cuda", "./h2-matmul", seed, cwd="/home/gputrial/trial", repeat=bool(start))
         wait_for_stage(start, 1)
-        run("dma", "./h2-big-memcpy", "65536", seed, cwd="/home/gputrial/trial")
+        run("dma", "./h2-big-memcpy", "65536", seed, cwd="/home/gputrial/trial", repeat=bool(start))
     print(subprocess.check_output(["ffmpeg", "-version"], text=True), end="", flush=True)
-    ffmpeg = ("ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-n")
+    ffmpeg = ("ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y")
     with tempfile.TemporaryDirectory(prefix="kayfabe-h2-workload-") as output:
         wait_for_stage(start, 2)
         run("nvenc", *ffmpeg, "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=60",
             "-frames:v", "250", "-pix_fmt", "yuv420p", "-c:v", "hevc_nvenc",
-            "-f", "hevc", "trial.hevc", cwd=output)
+            "-f", "hevc", "trial.hevc", cwd=output, repeat=bool(start))
         run("cpu-decode", *ffmpeg, "-threads", "2", "-i", "trial.hevc",
             "-f", "framemd5", "trial.framemd5", cwd=output)
         wait_for_stage(start, 3)
         run("nvdec", *ffmpeg, "-hwaccel", "cuda", "-hwaccel_output_format", "cuda",
             "-i", "trial.hevc", "-vf", "hwdownload,format=nv12", "-f", "framemd5",
-            "trial.nvdec.framemd5", cwd=output)
+            "trial.nvdec.framemd5", cwd=output, repeat=bool(start))
         for filename, expected in REFERENCE.items():
             digest = hashlib.sha256(Path(output, filename).read_bytes()).hexdigest()
             print(digest, filename, flush=True)

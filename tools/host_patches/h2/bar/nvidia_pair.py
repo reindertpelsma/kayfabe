@@ -208,11 +208,15 @@ def check_concurrent():
         calibration[vmid] = min(before[0], after[0]), max(before[1], after[1])
         print(f"VM {vmid} guest-to-host monotonic offset bounds (ns): {calibration[vmid]}", flush=True)
     for stage in ("cuda", "dma", "nvenc", "nvdec"):
-        latest_start = max(points[stage][0] + calibration[vmid][1]
-                           for vmid, points in zip(GPU_VMS, stages, strict=True))
-        earliest_end = min(points[stage][1] + calibration[vmid][0]
-                           for vmid, points in zip(GPU_VMS, stages, strict=True))
-        overlap = earliest_end - latest_start
+        first, second = (points[stage] for points in stages)
+        first_low, first_high = calibration[GPU_VMS[0]]
+        second_low, second_high = calibration[GPU_VMS[1]]
+        overlap = max(
+            min(first_end + first_low, second_end + second_low)
+            - max(first_start + first_high, second_start + second_high)
+            for first_start, first_end in first
+            for second_start, second_end in second
+        )
         if overlap <= 0:
             raise RuntimeError(f"No measured {stage} command overlap within clock bounds")
         print(f"PASS: {stage} command intervals overlapped by at least {overlap / 1e9:.3f}s", flush=True)
