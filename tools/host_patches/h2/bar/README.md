@@ -77,12 +77,10 @@ question in `docs/design/V3_VFIO_USER_FRONTEND.md` §2 option 0.
    VFIO BAR reads, so no guest access used the slow path.
 2. **Trapped doorbell (question 3): PASS.** Stock QEMU sent no
    `VFIO_DEVICE_IOEVENTFD` request for the mdev BAR. All 4096 guest writes took
-   the VFIO write path through QEMU. The optional `--mapped-doorbell` mode
-   failed twice with the DKMS build. A trace confirmed that QEMU registered
-   the read-only BAR0 host mapping as a KVM slot with flags `0x0`. QEMU
-   reported `kvm run failed Bad address` before the probe could record any
-   doorbell accesses. A controller polling a writable doorbell page remains
-   unproven.
+   the VFIO write path through QEMU. The earlier read-only BAR0 variant
+   failed before the probe recorded any doorbell accesses. A trace showed
+   QEMU registered the read-only host mapping with KVM slot flags `0x0`
+   and reported `kvm run failed Bad address`.
 3. **VFIO DMA import (question 1): PASS for file-backed guest pages.** The
    module pinned one guest page by IOVA with `vfio_pin_pages`. The
    unprivileged controller mapped it, an unprivileged CUDA client registered
@@ -97,6 +95,16 @@ question in `docs/design/V3_VFIO_USER_FRONTEND.md` §2 option 0.
    controller itself mapped (question 4 guard). The guest read the pattern
    from the whole page through the unmodified QEMU mapping, and returned to
    the scratch page after the controller dropped the source mapping.
+
+5. **Writable mapped doorbell: PASS.** Run `exercise.py --vmid 9908
+   --mapped-doorbell` with the built module. The guest writes a sequence to
+   BAR0. The controller maps the same page at file offset one page, polls
+   the sequence and writes an acknowledgment in a separate word. The guest
+   waits for each acknowledgment before its next write. Both sides verified
+   all 4096 updates with two mapping faults and zero VFIO reads, writes or
+   ioeventfd requests. This tests a single acknowledged update in flight.
+   It leaves back-to-back NVIDIA doorbell writes and production latency
+   unmeasured.
 
 The DKMS build on the same kernel reproduced the BAR transitions, DMA
 round trip, anonymous RAM refusal, NVIDIA page alias and revocation, and

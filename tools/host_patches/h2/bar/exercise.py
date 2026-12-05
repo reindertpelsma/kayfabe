@@ -301,7 +301,24 @@ def main():
                  "guest agent", timeout=60)
         if args.dma:
             exercise_dma(vmid, user, args.rm_probe)
-        elif args.doorbell or args.mapped_doorbell:
+        elif args.mapped_doorbell:
+            probe = (ROOT / "doorbell_probe.py").read_text()
+            with subprocess.Popen(
+                [sys.executable, "-u", "-c", probe, "controller", str(CONTROL)],
+                user=user.pw_uid, group=user.pw_gid, extra_groups=[],
+                stdout=subprocess.PIPE, text=True,
+            ) as process:
+                try:
+                    expect_reply(process, f"controller uid={user.pw_uid}")
+                    result = guest(vmid, "/usr/bin/python3", "-", "mapped", script=probe)
+                    print(result.get("out-data", ""), end="", flush=True)
+                    expect_reply(process, "verified 4096 mapped doorbell updates")
+                    if process.wait(timeout=10):
+                        raise RuntimeError("Doorbell controller failed")
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+        elif args.doorbell:
             result = guest(vmid, "/usr/bin/python3", "-",
                            script=(ROOT / "doorbell_probe.py").read_text())
             print(result.get("out-data", ""), end="", flush=True)
@@ -331,11 +348,15 @@ def main():
             raise RuntimeError("The VFIO DMA pin was not released")
         print("PASS: GPU DMA round trip through unmodified Proxmox QEMU", flush=True)
         return
-    if args.doorbell or args.mapped_doorbell:
+    if args.mapped_doorbell:
+        if ("doorbells=0 ioeventfd_requests=0" not in events or
+                not re.search(r"doorbell_reads=0 doorbell_faults=[1-9]\d*", events)):
+            raise RuntimeError("Mapped doorbells used the VFIO I/O path")
+        print("PASS: mapped doorbell updates reached the unprivileged controller", flush=True)
+        return
+    if args.doorbell:
         if "doorbells=4096 ioeventfd_requests=0" not in events:
             raise RuntimeError("The stock QEMU doorbell path differed from the expected VFIO writes")
-        if args.mapped_doorbell and "doorbell_reads=0 doorbell_faults=1" not in events:
-            raise RuntimeError("The read-only BAR did not deliver mapped reads and trapped writes")
         print("PASS: all doorbells reached stock VFIO without an ioeventfd request", flush=True)
         return
     if args.gpu_bar_probe:

@@ -300,10 +300,12 @@ static int h2_mmap(struct vfio_device *vdev, struct vm_area_struct *vma)
 	if ((doorbell ? !mapped_doorbell :
 	     vma->vm_pgoff != (H2_BAR_OFFSET >> PAGE_SHIFT)) ||
 	    vma->vm_end - vma->vm_start != PAGE_SIZE ||
-	    !(vma->vm_flags & VM_SHARED) || (vma->vm_flags & VM_WRITE))
+	    !(vma->vm_flags & VM_SHARED) ||
+	    (!doorbell && (vma->vm_flags & VM_WRITE)))
 		return -EINVAL;
 
-	vm_flags_clear(vma, VM_MAYWRITE);
+	if (!doorbell)
+		vm_flags_clear(vma, VM_MAYWRITE);
 	vm_flags_set(vma, VM_DONTEXPAND | VM_DONTDUMP);
 	vm_flags_set(vma, doorbell ? VM_MIXEDMAP : VM_PFNMAP);
 	vma->vm_ops = doorbell ? &h2_doorbell_vm_ops : &h2_vm_ops;
@@ -377,14 +379,15 @@ static long h2_control_ioctl(struct file *file, unsigned int cmd,
 
 static int h2_control_mmap(struct file *file, struct vm_area_struct *vma)
 {
-	if (vma->vm_pgoff || vma->vm_end - vma->vm_start != PAGE_SIZE ||
+	if (vma->vm_pgoff > (mapped_doorbell ? 1 : 0) ||
+	    vma->vm_end - vma->vm_start != PAGE_SIZE ||
 	    !(vma->vm_flags & VM_SHARED) || (vma->vm_flags & VM_EXEC))
 		return -EINVAL;
 
 	vm_flags_clear(vma, VM_MAYEXEC);
 	vm_flags_set(vma, VM_MIXEDMAP | VM_DONTCOPY | VM_DONTEXPAND | VM_DONTDUMP);
 	vma->vm_private_data = file->private_data;
-	vma->vm_ops = &h2_dma_vm_ops;
+	vma->vm_ops = vma->vm_pgoff ? &h2_doorbell_vm_ops : &h2_dma_vm_ops;
 	return 0;
 }
 
@@ -570,8 +573,9 @@ static int h2_region_info(struct vfio_device *vdev,
 		info->flags = VFIO_REGION_INFO_FLAG_READ | VFIO_REGION_INFO_FLAG_WRITE;
 		info->size = PCI_CFG_SPACE_SIZE;
 	} else if (info->index == VFIO_PCI_BAR0_REGION_INDEX) {
-		info->flags = VFIO_REGION_INFO_FLAG_READ |
-			(mapped_doorbell ? VFIO_REGION_INFO_FLAG_MMAP : VFIO_REGION_INFO_FLAG_WRITE);
+		info->flags = VFIO_REGION_INFO_FLAG_READ | VFIO_REGION_INFO_FLAG_WRITE;
+		if (mapped_doorbell)
+			info->flags |= VFIO_REGION_INFO_FLAG_MMAP;
 		info->size = PAGE_SIZE;
 		info->offset = H2_DOORBELL_OFFSET;
 	} else if (info->index == VFIO_PCI_BAR1_REGION_INDEX) {
