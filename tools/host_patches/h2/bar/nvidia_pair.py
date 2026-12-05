@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# ABOUTME: Drive two A2000-backed H2 guests concurrently on stock Proxmox QEMU.
+# ABOUTME: Drive two NVIDIA-backed H2 guests concurrently on stock Proxmox QEMU.
 # ABOUTME: Restart one guest while the other keeps submitting checked CUDA work.
 
 import base64
@@ -73,7 +73,7 @@ def watch_controller(stack, vmid, process):
     stack.callback(finish)
 
 
-def launch(stack, vmid, controller, user, create, *, isolation=False):
+def launch(stack, vmid, controller, user, create, *, isolation=False, gpu_name="NVIDIA RTX A2000"):
     vm_uuid = config_for(vmid)
     resources = contextlib.ExitStack()
     stack.callback(release_trial_vm, vmid, resources)
@@ -118,7 +118,7 @@ def launch(stack, vmid, controller, user, create, *, isolation=False):
     wait_for(lambda: run("qm", "guest", "cmd", vmid, "ping", timeout=8) == "",
              f"guest agent for {vmid}", timeout=60)
     if not isolation:
-        return boot_nvidia(vmid)
+        return boot_nvidia(vmid, gpu_name)
 
 
 def check_isolation(second):
@@ -270,6 +270,7 @@ def main():
     parser.add_argument("controller", type=Path)
     parser.add_argument("--dkms", action="store_true")
     parser.add_argument("--revision", required=True, help="Git revision of the staged controller and module sources")
+    parser.add_argument("--gpu-name", default="NVIDIA RTX A2000")
     parser.add_argument("--isolation", action="store_true", help="check the live windows with a synthetic PCI ID")
     args = parser.parse_args()
     if os.getuid() != 0 or socket.gethostname().split(".")[0] != "pve01":
@@ -308,8 +309,10 @@ def main():
         create, = Path("/sys/devices", MODULE, "mdev_supported_types").glob("*/create")
         first = stack.enter_context(contextlib.ExitStack())
         second = stack.enter_context(contextlib.ExitStack())
-        first_uuid = launch(first, GPU_VMS[0], args.controller, user, create, isolation=args.isolation)
-        second_uuid = launch(second, GPU_VMS[1], args.controller, user, create, isolation=args.isolation)
+        first_uuid = launch(first, GPU_VMS[0], args.controller, user, create,
+                            isolation=args.isolation, gpu_name=args.gpu_name)
+        second_uuid = launch(second, GPU_VMS[1], args.controller, user, create,
+                             isolation=args.isolation, gpu_name=args.gpu_name)
         if args.isolation:
             check_isolation(second)
             return
@@ -319,7 +322,7 @@ def main():
 
         def restart():
             second.close()
-            if launch(second, GPU_VMS[1], args.controller, user, create) != second_uuid:
+            if launch(second, GPU_VMS[1], args.controller, user, create, gpu_name=args.gpu_name) != second_uuid:
                 raise RuntimeError("The restarted guest GPU UUID changed")
 
         check_restart(*GPU_VMS, restart)

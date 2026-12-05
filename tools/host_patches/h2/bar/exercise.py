@@ -305,9 +305,10 @@ with open(sys.argv[1], "r+b", buffering=0) as control:
     print("PASS: stock QEMU routed both controller eventfds to guest MSI-X", flush=True)
 
 
-def boot_nvidia(vmid):
+def boot_nvidia(vmid, gpu_name="NVIDIA RTX A2000"):
     probe = """
 import subprocess
+import sys
 
 def fail(code):
     log = subprocess.run(["dmesg"], capture_output=True, text=True, check=True)
@@ -334,11 +335,11 @@ result = subprocess.run(["timeout", "-k", "3", "18", "nvidia-smi", "-L"],
                         capture_output=True, text=True)
 print(result.stdout, end="")
 print(result.stderr, end="")
-if result.returncode or "NVIDIA RTX A2000" not in result.stdout:
+if result.returncode or sys.argv[1] not in result.stdout:
     fail(result.returncode or 1)
-print("PASS: stock NVIDIA guest driver initialized the H2 A2000")
+print(f"PASS: stock NVIDIA guest driver initialized {sys.argv[1]}")
 """
-    result = guest(vmid, "/usr/bin/python3", "-u", "-", script=probe)
+    result = guest(vmid, "/usr/bin/python3", "-u", "-", gpu_name, script=probe)
     print(result["out-data"], end="", flush=True)
     device, = [line for line in result["out-data"].splitlines() if line.startswith("GPU ")]
     return device.partition("UUID: ")[2].removesuffix(")")
@@ -438,6 +439,7 @@ def main():
     mode.add_argument("--gpu-bar-probe", type=Path)
     parser.add_argument("--mapped-windows", action="store_true")
     parser.add_argument("--nvidia-boot", action="store_true")
+    parser.add_argument("--gpu-name", default="NVIDIA RTX A2000")
     parser.add_argument("--workloads", action="store_true")
     ram = parser.add_mutually_exclusive_group()
     ram.add_argument("--shared-ram", action="store_true")
@@ -557,7 +559,7 @@ def main():
         wait_for(lambda: run("qm", "guest", "cmd", vmid, "ping", timeout=8) == "",
                  "guest agent", timeout=60)
         if args.nvidia_boot:
-            boot_nvidia(vmid)
+            boot_nvidia(vmid, args.gpu_name)
             if args.workloads:
                 run_workloads(vmid)
         elif args.register_probe:
