@@ -161,10 +161,86 @@ def exercise(vmid, user):
         raise RuntimeError("Guest probe recorded an unexpected transition")
 
 
+def exercise_dma(vmid, user, rm_probe):
+    probe = (ROOT / "dma_probe.py").read_text()
+    result = guest(
+        vmid, "/usr/bin/bash", "-c",
+        f'exec /usr/bin/python3 - guest > {PROGRESS}',
+        script=probe, async_=True,
+    )
+    wait_for(lambda: any(line.startswith("iova=") for line in read_progress(vmid)),
+             "guest to publish the test buffer address")
+    line, = [line for line in read_progress(vmid) if line.startswith("iova=")]
+    iova = int(line.removeprefix("iova="), 0)
+    if rm_probe is not None:
+        subprocess.run(
+            [str(rm_probe), hex(iova)],
+            user=user.pw_uid, group=user.pw_gid, extra_groups=[], check=True, timeout=30,
+        )
+    result_host = subprocess.run(
+        [sys.executable, "-u", "-c", probe, "host", str(CONTROL), hex(iova)],
+        user=user.pw_uid, group=user.pw_gid, extra_groups=[], timeout=45,
+    )
+    if result_host.returncode:
+        raise RuntimeError(f"Host DMA probe exited with status {result_host.returncode}")
+    result = json.loads(run("qm", "guest", "exec-status", vmid, str(result["pid"])))
+    if not result.get("exited") or result.get("exitcode") != 0:
+        raise RuntimeError(f"Guest DMA probe failed: {result}")
+    print("\n".join(read_progress(vmid)), flush=True)
+
+
+def exercise_gpu_bar(vmid, user, probe_path):
+    sequence = ("scratch", "a", "scratch")
+    result = guest(
+        vmid, "/usr/bin/bash", "-c",
+        f'exec /usr/bin/python3 - "$@" > {PROGRESS}',
+        "h2-probe", *sequence,
+        script=(ROOT / "probe.py").read_text(), async_=True,
+    )
+    expect(vmid, 1, "scratch")
+    with subprocess.Popen(
+        [str(probe_path)], user=user.pw_uid, group=user.pw_gid, extra_groups=[],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+    ) as process:
+        try:
+            expect_reply(process, "published NVIDIA framebuffer page")
+            try:
+                expect(vmid, 2, "a")
+            except RuntimeError:
+                pid = str(result["pid"])
+                print(run("qm", "guest", "exec-status", vmid, pid), flush=True)
+                print(read_progress(vmid), flush=True)
+                raise
+            process.stdin.write("unmap\n")
+            process.stdin.flush()
+            expect_reply(process, "dropped NVIDIA framebuffer mapping")
+            expect(vmid, 3, "scratch")
+            if process.wait(timeout=15):
+                raise RuntimeError("The NVIDIA framebuffer provider did not exit cleanly")
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=15)
+    status = json.loads(run("qm", "guest", "exec-status", vmid, str(result["pid"])))
+    if not status.get("exited") or status.get("exitcode") != 0:
+        raise RuntimeError(f"Guest framebuffer probe failed: {status}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--vmid", required=True, choices=("9908",))
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--dma", action="store_true")
+    mode.add_argument("--doorbell", action="store_true")
+    mode.add_argument("--mapped-doorbell", action="store_true")
+    mode.add_argument("--gpu-bar-probe", type=Path)
+    parser.add_argument("--shared-ram", action="store_true")
+    parser.add_argument("--rm-probe", type=Path)
     args = parser.parse_args()
+    if args.rm_probe is not None and (not args.dma or not args.rm_probe.is_absolute()):
+        parser.error("--rm-probe requires --dma and an absolute executable path")
+    if args.gpu_bar_probe is not None and not args.gpu_bar_probe.is_absolute():
+        parser.error("--gpu-bar-probe requires an absolute executable path")
     vmid = args.vmid
     if os.getuid() != 0 or socket.gethostname().split(".")[0] != "pve01":
         parser.error("Run as root on pve01")
@@ -185,6 +261,12 @@ def main():
     device = Path("/sys/bus/mdev/devices", device_name)
     types = Path("/sys/devices", MODULE, "mdev_supported_types")
     qemu_arg = f"-device vfio-pci,sysfsdev={device},id=h2bar"
+    if args.shared_ram:
+        memory, = [line.removeprefix("memory: ") for line in config if line.startswith("memory: ")]
+        qemu_arg += (
+            f" -object memory-backend-memfd,id=h2ram,size={int(memory)}M,share=on"
+            " -machine memory-backend=h2ram"
+        )
     installed = False
     configured = False
     started = False
@@ -192,7 +274,8 @@ def main():
     try:
         run("modprobe", "mdev")
         run("modprobe", "vfio_iommu_type1")
-        run("insmod", str(ROOT / f"{MODULE}.ko"))
+        module_args = ["mapped_doorbell=1"] if args.mapped_doorbell else []
+        run("insmod", str(ROOT / f"{MODULE}.ko"), *module_args)
         installed = True
         create = list(types.glob("*/create"))
         if len(create) != 1:
@@ -212,7 +295,16 @@ def main():
         print(f"VM {vmid} packaged QEMU {qemu}", flush=True)
         wait_for(lambda: run("qm", "guest", "cmd", vmid, "ping", timeout=8) == "",
                  "guest agent", timeout=60)
-        exercise(vmid, user)
+        if args.dma:
+            exercise_dma(vmid, user, args.rm_probe)
+        elif args.doorbell or args.mapped_doorbell:
+            result = guest(vmid, "/usr/bin/python3", "-",
+                           script=(ROOT / "doorbell_probe.py").read_text())
+            print(result.get("out-data", ""), end="", flush=True)
+        elif args.gpu_bar_probe:
+            exercise_gpu_bar(vmid, user, args.gpu_bar_probe)
+        else:
+            exercise(vmid, user)
     finally:
         if started and run("qm", "status", vmid).strip() != "status: stopped":
             try:
@@ -230,6 +322,23 @@ def main():
         if installed:
             events = run("journalctl", "-k", "--since", since, "--grep", MODULE, "--no-pager")
             print(events, end="", flush=True)
+    if args.dma:
+        if "released the VFIO DMA page" not in events:
+            raise RuntimeError("The VFIO DMA pin was not released")
+        print("PASS: GPU DMA round trip through unmodified Proxmox QEMU", flush=True)
+        return
+    if args.doorbell or args.mapped_doorbell:
+        if "doorbells=4096 ioeventfd_requests=0" not in events:
+            raise RuntimeError("The stock QEMU doorbell path differed from the expected VFIO writes")
+        if args.mapped_doorbell and "doorbell_reads=0 doorbell_faults=1" not in events:
+            raise RuntimeError("The read-only BAR did not deliver mapped reads and trapped writes")
+        print("PASS: all doorbells reached stock VFIO without an ioeventfd request", flush=True)
+        return
+    if args.gpu_bar_probe:
+        if "revoked source GPU mapping" not in events:
+            raise RuntimeError("No NVIDIA source mapping invalidation was observed")
+        print("PASS: stock QEMU mapped a real NVIDIA page and recovered on revocation", flush=True)
+        return
     counters = re.findall(r"slot=\d+ faults=(\d+) bar_reads=(\d+)", events)
     if not counters or int(counters[-1][0]) < 7 or int(counters[-1][1]) != 0:
         raise RuntimeError("Expected at least seven faults and zero VFIO BAR reads")
