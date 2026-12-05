@@ -12,7 +12,7 @@ The original page-switch test runs separately from the NVIDIA mode. The guest
 continues to read through one mapping while the controller changes pages,
 exits, and restarts.
 
-The module allocates three pages and exposes a read-only 4 KiB BAR1 on x86.
+The page-switch test uses three pages and exposes a read-only 4 KiB BAR1 on x86.
 Two pages carry fixed test bytes. The third is the zero-filled scratch page.
 The controller can select either test page by writing one byte to
 `/dev/kayfabe_h2_bar-<mdev-uuid>`. Its file descriptor closes on exit, which selects the
@@ -88,7 +88,8 @@ RAM-device regions for VFIO mmaps. The read-only BAR0 experiment below
 registered a writable KVM slot over a read-only host mapping and failed.
 For initial H2 integration both BAR0 directions trap. The register probe
 does not wait for userspace before completing each VFIO access. In the
-test, 252 of 256 immediate reads returned the prior register word.
+initial ordering run, 252 of 256 immediate reads returned the prior register
+word. A later mapped-window run measured 66 of 256.
 Each polling read eventually returned the correct word. The probe also
 checks the Ampere BCR_CTRL register, where the write itself determines
 the valid bit. The controller supplies the hardware model's bit masks.
@@ -269,7 +270,7 @@ round trip, anonymous RAM refusal, NVIDIA page alias and revocation, and
 trapped doorbells. DKMS signed the module with the host's existing key
 and `modprobe` loaded it.
 
-The subsequent A2000 acceptance run used Proxmox QEMU package `11.1.3-4`,
+The initial A2000 acceptance at `08f55aac` used Proxmox QEMU package `11.1.3-4`,
 kernel `7.0.14-31-pve`, and stock NVIDIA `595.91.07` on host and guests.
 The guest driver enumerated the A2000 and passed the CUDA, exact DMA,
 and native-reference HEVC checks. Both guests then passed the workloads
@@ -277,6 +278,15 @@ concurrently from a fresh DKMS install, with 12.15 seconds of workload
 overlap. The surviving guest passed 15 CUDA and DMA iterations during
 the 27.3-second peer restart. The second guest then passed all workloads again.
 The independent PRAMIN, BAR1, and BAR2 markers also passed after peer teardown.
+The hardened acceptance at `767fb7da` used the same host, kernel, QEMU and
+NVIDIA versions. Both guests passed the full matrix check, byte-exact DMA,
+and the three HEVC hashes. The individual command interval overlaps were
+at least 1.137 s for CUDA, 0.751 s for DMA, 2.756 s for NVENC, and 1.918 s for
+NVDEC after accounting for clock sampling. VM 9908 completed 14 checked CUDA
+and DMA iterations during the 28.6 s restart. VM 9909 passed the workloads
+again after restart. The native control ran FFmpeg `7.1.5-0+deb13u1` and the
+guests ran `7.1.6-0+deb13u1`. Both produced the reference hashes.
+
 Secure Boot enforcement and production performance remain untested.
 
 The first driver boot failed the BAR0 window test. An asynchronous PRAMIN
