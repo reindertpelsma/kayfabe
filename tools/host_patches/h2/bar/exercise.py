@@ -489,7 +489,8 @@ def main():
     installed = False
     configured = False
     started = False
-    since = datetime.now().isoformat(sep=" ", timespec="seconds")
+    events = ""
+    since = datetime.now().isoformat(sep=" ", timespec="microseconds")
     try:
         if args.shared_file_ram:
             if "machine: q35" not in config or "memory: 4096" not in config:
@@ -592,22 +593,29 @@ def main():
         else:
             exercise(vmid, user, control)
     finally:
-        if started:
-            stop_trial_vm(vmid)
-        # Keep independent cleanup steps running when another step fails.
-        with contextlib.ExitStack() as cleanup:
-            if ram_directory is not None:
-                cleanup.callback(shutil.rmtree, ram_directory)
+        try:
+            if started:
+                stop_trial_vm(vmid)
+            # Keep independent cleanup steps running when another step fails.
+            with contextlib.ExitStack() as cleanup:
+                if ram_directory is not None:
+                    cleanup.callback(shutil.rmtree, ram_directory)
+                if installed:
+                    cleanup.callback(run, "rmmod", MODULE)
+                cleanup.callback(remove_device, device)
+                if configured:
+                    cleanup.callback(detach_vm_args, vmid, qemu_arg)
+                if registers is not None:
+                    cleanup.callback(reap_controller, registers)
+        finally:
             if installed:
-                cleanup.callback(run, "rmmod", MODULE)
-            cleanup.callback(remove_device, device)
-            if configured:
-                cleanup.callback(detach_vm_args, vmid, qemu_arg)
-            if registers is not None:
-                cleanup.callback(reap_controller, registers)
+                try:
+                    events = kernel_events(since)
+                except RuntimeError as error:
+                    print(error, file=sys.stderr, flush=True)
+                else:
+                    print(events, end="", flush=True)
 
-    events = kernel_events(since)
-    print(events, end="", flush=True)
     if args.register_probe:
         return
     if args.irq:

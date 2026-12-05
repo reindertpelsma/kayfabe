@@ -2,12 +2,7 @@
  * ABOUTME: Adapt the Kayfabe benchmark probe for H2 acceptance. */
 /* Derived from scripts/bench/probes/matmul_test.c. */
 /*
- * matmul_test.c — substantial GPU compute via cuLaunchKernel.
- *
- * Allocates 1024x1024 FP32 matrices A, B on GPU, computes C = A * B with a
- * simple PTX matmul kernel, then verifies one row on the CPU.  Proves real
- * compute throughput, not just memcpy, through the nvkvm forwarder.
- *
+ * Compute C = A * B with a PTX kernel and compare the full matrix to the CPU.
  * Exit codes: 0 pass, 1 init/ctx, 2 alloc, 3 launch, 4 verify.
  */
 #include <stdio.h>
