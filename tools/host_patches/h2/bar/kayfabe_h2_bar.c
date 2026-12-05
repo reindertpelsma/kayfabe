@@ -29,7 +29,8 @@
 #define H2_DOORBELL_OFFSET (2 * PAGE_SIZE)
 #define H2_REGISTER_OFFSET SZ_128M
 #define H2_REGISTER_QUEUE_DEPTH 1024
-#define H2_REGISTER_READY _IOW('K', 0x23, __u32)
+#define H2_WRITEBACK_RULES 3
+#define H2_REGISTER_READY _IOW('K', 0x23, struct h2_register_config)
 #define H2_MSIX_OFFSET (3 * PAGE_SIZE)
 #define H2_MSIX_CAP 0x40
 #define H2_MSIX_VECTORS 32
@@ -41,6 +42,24 @@
 #define H2_MAP_GPU_PAGE _IOW('K', 0x21, __u64)
 #define H2_NVIDIA_MAJOR 195
 #define H2_NVIDIA_CTL_MINOR 255
+
+struct h2_writeback_rule {
+	__u32 offset;
+	__u32 preserve;
+	__u32 fixed;
+};
+
+struct h2_register_config {
+	__u32 bytes;
+	__u32 count;
+	struct h2_writeback_rule rules[H2_WRITEBACK_RULES];
+};
+
+struct h2_writeback {
+	struct h2_writeback_rule rule;
+	u32 value;
+	unsigned int pending;
+};
 
 struct h2_register_write {
 	__u32 offset;
@@ -73,6 +92,10 @@ struct h2_bar {
 	wait_queue_head_t register_wait;
 	DECLARE_KFIFO(register_writes, struct h2_register_write, H2_REGISTER_QUEUE_DEPTH);
 	void *register_shadow;
+	struct h2_writeback writebacks[H2_WRITEBACK_RULES];
+	unsigned int writeback_count;
+	struct h2_writeback *inflight_writeback;
+	bool register_started;
 	bool register_ready;
 	bool register_failed;
 	struct mutex irq_lock;
@@ -366,6 +389,7 @@ static int h2_control_open(struct inode *inode, struct file *file)
 	} else {
 		get_device(&bar->vdev.device);
 		bar->controller_open = true;
+		bar->register_started = false;
 		bar->control_mapping = file->f_mapping;
 		file->private_data = bar;
 		nonseekable_open(inode, file);
@@ -419,25 +443,47 @@ static int h2_bind_irq(struct h2_bar *bar, void __user *user)
 	return ret;
 }
 
+/* Call under register_lock. */
+static struct h2_writeback *h2_writeback_for(struct h2_bar *bar, u32 off)
+{
+	unsigned int i;
+
+	for (i = 0; i < bar->writeback_count; i++)
+		if (bar->writebacks[i].rule.offset == off)
+			return &bar->writebacks[i];
+	return NULL;
+}
+
 static int h2_register_start(struct h2_bar *bar, void __user *user)
 {
-	u32 bytes;
+	struct h2_register_config config;
+	unsigned int i;
 	int ret = 0;
 
-	if (get_user(bytes, (__u32 __user *)user))
+	if (copy_from_user(&config, user, sizeof(config)))
 		return -EFAULT;
-	if (bytes != register_bytes)
+	if (config.bytes != register_bytes || config.count > H2_WRITEBACK_RULES)
 		return -EINVAL;
+	for (i = 0; i < config.count; i++)
+		if (!IS_ALIGNED(config.rules[i].offset, sizeof(u32)) ||
+		    config.rules[i].offset >= config.bytes)
+			return -EINVAL;
 
 	mutex_lock(&bar->control_lock);
 	spin_lock(&bar->register_lock);
 	if (!bar->register_shadow || bar->removed)
 		ret = -ENODEV;
-	else if (bar->register_ready)
+	else if (bar->register_started)
 		ret = -EBUSY;
 	else {
 		kfifo_reset(&bar->register_writes);
+		memset(bar->writebacks, 0, sizeof(bar->writebacks));
+		bar->writeback_count = config.count;
+		for (i = 0; i < config.count; i++)
+			bar->writebacks[i].rule = config.rules[i];
+		bar->inflight_writeback = NULL;
 		bar->register_failed = false;
+		bar->register_started = true;
 		bar->register_ready = true;
 	}
 	spin_unlock(&bar->register_lock);
@@ -511,6 +557,13 @@ static ssize_t h2_control_read(struct file *file, char __user *buf,
 	ret = mutex_lock_interruptible(&bar->register_reader);
 	if (ret)
 		return ret;
+	/* The controller applies each record before asking for the next one. */
+	spin_lock(&bar->register_lock);
+	if (bar->inflight_writeback) {
+		bar->inflight_writeback->pending--;
+		bar->inflight_writeback = NULL;
+	}
+	spin_unlock(&bar->register_lock);
 	ret = wait_event_interruptible(bar->register_wait,
 		!READ_ONCE(bar->register_ready) ||
 		READ_ONCE(bar->register_failed) || !kfifo_is_empty(&bar->register_writes));
@@ -533,6 +586,8 @@ static ssize_t h2_control_read(struct file *file, char __user *buf,
 	}
 	spin_lock(&bar->register_lock);
 	kfifo_skip(&bar->register_writes);
+	if (write.width == sizeof(u32))
+		bar->inflight_writeback = h2_writeback_for(bar, write.offset);
 	spin_unlock(&bar->register_lock);
 	ret = sizeof(write);
 out:
@@ -635,6 +690,7 @@ static ssize_t h2_register_write(struct h2_bar *bar, const char __user *buf,
 				 size_t count, loff_t *pos)
 {
 	struct h2_register_write write = {};
+	struct h2_writeback *writeback;
 	__le64 value = 0;
 	int ret;
 
@@ -653,6 +709,12 @@ static ssize_t h2_register_write(struct h2_bar *bar, const char __user *buf,
 		bar->register_failed = true;
 		ret = -EOVERFLOW;
 	} else {
+		writeback = count == sizeof(u32) ? h2_writeback_for(bar, write.offset) : NULL;
+		if (writeback) {
+			writeback->value = ((u32)write.value & writeback->rule.preserve) |
+				writeback->rule.fixed;
+			writeback->pending++;
+		}
 		*pos += count;
 		ret = count;
 	}
@@ -669,12 +731,25 @@ static ssize_t h2_read(struct vfio_device *vdev, char __user *buf,
 
 	if (h2_register_access(*pos)) {
 		loff_t offset = *pos - H2_REGISTER_OFFSET;
+		struct h2_writeback *writeback;
+		__le32 posted;
+		bool use_posted = false;
 
 		if (!h2_register_valid(offset, count))
 			return -EINVAL;
-		if (!READ_ONCE(bar->register_ready))
+		if (!READ_ONCE(bar->register_ready) || READ_ONCE(bar->register_failed))
 			return -ENODEV;
-		if (copy_to_user(buf, bar->register_shadow + offset, count))
+		if (count == sizeof(u32)) {
+			spin_lock(&bar->register_lock);
+			writeback = h2_writeback_for(bar, offset);
+			if (writeback && writeback->pending) {
+				posted = cpu_to_le32(writeback->value);
+				use_posted = true;
+			}
+			spin_unlock(&bar->register_lock);
+		}
+		if (copy_to_user(buf, use_posted ? (void *)&posted :
+				 bar->register_shadow + offset, count))
 			return -EFAULT;
 		*pos += count;
 		return count;

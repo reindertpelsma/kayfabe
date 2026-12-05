@@ -7,6 +7,8 @@ import mmap
 from pathlib import Path
 import time
 
+BCR_CTRL = 0x111668
+
 device, = [
     path for path in Path("/sys/bus/pci/devices").iterdir()
     if (path / "vendor").read_text().strip() == "0x1b36"
@@ -36,5 +38,20 @@ try:
             print("PASS: stock QEMU reads Kayfabe's BAR0 shadow and forwards trapped writes")
         finally:
             del boot, scratch
+        page_offset = BCR_CTRL // mmap.PAGESIZE * mmap.PAGESIZE
+        with mmap.mmap(resource.fileno(), mmap.PAGESIZE, offset=page_offset) as firmware:
+            bcr = ctypes.c_uint32.from_buffer(firmware, BCR_CTRL - page_offset)
+            try:
+                for sequence in range(256):
+                    written = 0x10 if sequence % 2 == 0 else 0
+                    bcr.value = written
+                    actual = bcr.value
+                    if actual != written | 1:
+                        raise RuntimeError(
+                            f"BCR_CTRL read {actual:#010x} immediately after {written:#010x}"
+                        )
+            finally:
+                del bcr
+        print("PASS: 256 consecutive BCR_CTRL writes had immediate modeled readback")
 finally:
     (device / "enable").write_text("0\n")

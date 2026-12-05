@@ -25,8 +25,17 @@ pub(super) fn serve(device: Device, control: CharDevice) -> Result<(), Box<dyn s
     device.attach_shadow(0, unsafe { RawRegion::adopt(span.as_ptr(), span.len()) });
     device.seal_shadow();
 
-    let mut size = u32::try_from(bytes)?.to_ne_bytes();
-    control.ioctl(ioctl::write(b'K', 0x23, size.len())?, &mut size, &mut [])?;
+    let mut setup = [0; 44];
+    setup[..4].copy_from_slice(&u32::try_from(bytes)?.to_ne_bytes());
+    let rules = device.h2_firmware_writebacks();
+    setup[4..8].copy_from_slice(&u32::try_from(rules.len())?.to_ne_bytes());
+    for ((offset, preserve, fixed), slot) in rules.into_iter().zip(setup[8..].chunks_exact_mut(12))
+    {
+        slot[..4].copy_from_slice(&offset.to_ne_bytes());
+        slot[4..8].copy_from_slice(&preserve.to_ne_bytes());
+        slot[8..].copy_from_slice(&fixed.to_ne_bytes());
+    }
+    control.ioctl(ioctl::write(b'K', 0x23, setup.len())?, &mut setup, &mut [])?;
     println!("serving {bytes} BAR0 register bytes");
     let result = forward_writes(
         &device,

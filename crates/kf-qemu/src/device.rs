@@ -1611,6 +1611,35 @@ impl Device {
         self.prof.bar0_handler.add(ns);
     }
 
+    /// Describe Ampere firmware writes that determine immediate readback.
+    /// Each row contains the BAR0 offset, preserved input bits and fixed output bits.
+    #[must_use]
+    pub fn h2_firmware_writebacks(&self) -> Vec<(u32, u32, u32)> {
+        use kf_arch::gsp::GspReg;
+        if self.family != kf_chip::Family::Ampere {
+            return Vec::new();
+        }
+        [
+            GspReg::GspFalconDmatrfcmd,
+            GspReg::Sec2FalconDmatrfcmd,
+            GspReg::GspRiscvBcrCtrl,
+        ]
+        .into_iter()
+        .filter_map(|reg| {
+            let (0, offset) = self.store_model.at(reg)? else {
+                return None;
+            };
+            let fixed = self.store_model.answer_on_store(reg, 0)?;
+            let ones = self.store_model.answer_on_store(reg, u64::from(u32::MAX))?;
+            Some((
+                u32::try_from(offset).ok()?,
+                u32::try_from(ones & !fixed).ok()?,
+                u32::try_from(fixed).ok()?,
+            ))
+        })
+        .collect()
+    }
+
     /// A human name for a BAR0 offset, for the `PROF` census.
     #[must_use]
     pub fn reg_name(&self, off: u64) -> &'static str {

@@ -85,10 +85,14 @@ registered a writable KVM slot over a read-only host mapping and failed.
 For initial H2 integration both BAR0 directions trap. The register probe
 does not wait for userspace before completing each VFIO access. In the
 test, 252 of 256 immediate reads returned the prior register word.
-Each polling read eventually returned the correct word. The real driver
-needs ordered readback for registers that affect initialization. The
-probe also leaves the timer, PRAMIN, BAR1/BAR2 aperture wiring, and guest
-RAM registration outside the register test.
+Each polling read eventually returned the correct word. The probe also
+checks the Ampere BCR_CTRL register, where the write itself determines
+the valid bit. The controller supplies the hardware model's bit masks.
+The module uses them only until Kayfabe applies the queued write. The
+old module failed this check on its first write. The current module
+passed 256 immediate BCR_CTRL readbacks. Actual device completions still
+come from Kayfabe. The timer, PRAMIN, BAR1/BAR2 aperture wiring, and guest
+RAM registration remain outside this register test.
 
 ## Install on a Proxmox test host
 
