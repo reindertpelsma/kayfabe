@@ -48,14 +48,31 @@ pub(super) fn serve(
         slot[4..8].copy_from_slice(&preserve.to_ne_bytes());
         slot[8..].copy_from_slice(&fixed.to_ne_bytes());
     }
-    control.ioctl(ioctl::write(b'K', 0x23, setup.len())?, &mut setup, &mut [])?;
-    println!("serving {bytes} BAR0 register bytes");
-    let result = forward_writes(
-        &device,
-        std::fs::File::from(control.as_fd().try_clone_to_owned()?),
-    );
-    device.stop();
-    result
+    kf_qemu::failclosed::install();
+    std::thread::scope(|scope| {
+        let result = (|| {
+            let loops: [(&str, fn(&Device)); 4] = [
+                ("h2-drainer", Device::drainer_loop),
+                ("h2-worker-0", Device::worker_loop),
+                ("h2-worker-1", Device::worker_loop),
+                ("h2-vamgr", Device::va_loop),
+            ];
+            for (name, run) in loops {
+                let device = &device;
+                std::thread::Builder::new()
+                    .name(name.to_owned())
+                    .spawn_scoped(scope, move || run(device))?;
+            }
+            control.ioctl(ioctl::write(b'K', 0x23, setup.len())?, &mut setup, &mut [])?;
+            println!("serving {bytes} BAR0 register bytes");
+            forward_writes(
+                &device,
+                std::fs::File::from(control.as_fd().try_clone_to_owned()?),
+            )
+        })();
+        device.stop();
+        result
+    })
 }
 
 struct GuestRam<'a> {

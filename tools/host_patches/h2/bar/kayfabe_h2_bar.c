@@ -58,7 +58,7 @@ struct h2_register_config {
 struct h2_writeback {
 	struct h2_writeback_rule rule;
 	u32 value;
-	unsigned int pending;
+	bool written;
 };
 
 struct h2_register_write {
@@ -94,7 +94,6 @@ struct h2_bar {
 	void *register_shadow;
 	struct h2_writeback writebacks[H2_WRITEBACK_RULES];
 	unsigned int writeback_count;
-	struct h2_writeback *inflight_writeback;
 	bool register_started;
 	bool register_ready;
 	bool register_failed;
@@ -481,7 +480,6 @@ static int h2_register_start(struct h2_bar *bar, void __user *user)
 		bar->writeback_count = config.count;
 		for (i = 0; i < config.count; i++)
 			bar->writebacks[i].rule = config.rules[i];
-		bar->inflight_writeback = NULL;
 		bar->register_failed = false;
 		bar->register_started = true;
 		bar->register_ready = true;
@@ -557,13 +555,6 @@ static ssize_t h2_control_read(struct file *file, char __user *buf,
 	ret = mutex_lock_interruptible(&bar->register_reader);
 	if (ret)
 		return ret;
-	/* The controller applies each record before asking for the next one. */
-	spin_lock(&bar->register_lock);
-	if (bar->inflight_writeback) {
-		bar->inflight_writeback->pending--;
-		bar->inflight_writeback = NULL;
-	}
-	spin_unlock(&bar->register_lock);
 	ret = wait_event_interruptible(bar->register_wait,
 		!READ_ONCE(bar->register_ready) ||
 		READ_ONCE(bar->register_failed) || !kfifo_is_empty(&bar->register_writes));
@@ -586,8 +577,6 @@ static ssize_t h2_control_read(struct file *file, char __user *buf,
 	}
 	spin_lock(&bar->register_lock);
 	kfifo_skip(&bar->register_writes);
-	if (write.width == sizeof(u32))
-		bar->inflight_writeback = h2_writeback_for(bar, write.offset);
 	spin_unlock(&bar->register_lock);
 	ret = sizeof(write);
 out:
@@ -713,7 +702,8 @@ static ssize_t h2_register_write(struct h2_bar *bar, const char __user *buf,
 		if (writeback) {
 			writeback->value = ((u32)write.value & writeback->rule.preserve) |
 				writeback->rule.fixed;
-			writeback->pending++;
+			/* A delayed firmware publication can describe an older write. */
+			writeback->written = true;
 		}
 		*pos += count;
 		ret = count;
@@ -742,7 +732,7 @@ static ssize_t h2_read(struct vfio_device *vdev, char __user *buf,
 		if (count == sizeof(u32)) {
 			spin_lock(&bar->register_lock);
 			writeback = h2_writeback_for(bar, offset);
-			if (writeback && writeback->pending) {
+			if (writeback && writeback->written) {
 				posted = cpu_to_le32(writeback->value);
 				use_posted = true;
 			}

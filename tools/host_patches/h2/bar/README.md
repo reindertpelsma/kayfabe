@@ -88,11 +88,20 @@ test, 252 of 256 immediate reads returned the prior register word.
 Each polling read eventually returned the correct word. The probe also
 checks the Ampere BCR_CTRL register, where the write itself determines
 the valid bit. The controller supplies the hardware model's bit masks.
-The module uses them only until Kayfabe applies the queued write. The
-old module failed this check on its first write. The current module
-passed 256 immediate BCR_CTRL readbacks. Actual device completions still
-come from Kayfabe. The timer, PRAMIN, BAR1/BAR2 aperture wiring, and guest
-RAM registration remain outside this register test.
+The module keeps the newest modeled value for that register until the
+controller stops. This prevents an older update from the register
+drainer from replacing it. The old module failed the immediate readback
+test. The current module passed 256 immediate BCR_CTRL readbacks. Actual device completions still
+come from Kayfabe. The timer, PRAMIN, and BAR1/BAR2 aperture wiring
+remain outside this register test.
+
+Add `--shared-file-ram` on the 4096 MiB Q35 trial VM to register its RAM
+with the same controller. The runner uses a private tmpfs file for the
+QEMU memory backend. Kayfabe maps the first 2 GiB at guest address zero
+and the next 2 GiB at guest address 4 GiB. The controller unregisters
+both ranges during teardown. A separate live test resolved a guest page
+above 4 GiB to the matching file offset and verified a 4096-byte A2000
+CUDA round trip through it.
 
 ## Install on a Proxmox test host
 
