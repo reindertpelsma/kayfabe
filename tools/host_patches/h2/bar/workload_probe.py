@@ -40,18 +40,18 @@ def main(seed, start, native):
         wait_for_stage(start, 1)
         run("dma", "./h2-big-memcpy", "65536", seed, cwd="/home/gputrial/trial", repeat=bool(start))
     print(subprocess.check_output(["ffmpeg", "-version"], text=True), end="", flush=True)
-    ffmpeg = ("ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y")
+    ffmpeg = ("ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-n")
     with tempfile.TemporaryDirectory(prefix="kayfabe-h2-workload-") as output:
         wait_for_stage(start, 2)
         run("nvenc", *ffmpeg, "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=60",
             "-frames:v", "250", "-pix_fmt", "yuv420p", "-c:v", "hevc_nvenc",
-            "-f", "hevc", "trial.hevc", cwd=output, repeat=bool(start))
+            "-f", "hevc", "trial.hevc", cwd=output)
         run("cpu-decode", *ffmpeg, "-threads", "2", "-i", "trial.hevc",
             "-f", "framemd5", "trial.framemd5", cwd=output)
         wait_for_stage(start, 3)
         run("nvdec", *ffmpeg, "-hwaccel", "cuda", "-hwaccel_output_format", "cuda",
             "-i", "trial.hevc", "-vf", "hwdownload,format=nv12", "-f", "framemd5",
-            "trial.nvdec.framemd5", cwd=output, repeat=bool(start))
+            "trial.nvdec.framemd5", cwd=output)
         for filename, expected in REFERENCE.items():
             digest = hashlib.sha256(Path(output, filename).read_bytes()).hexdigest()
             print(digest, filename, flush=True)

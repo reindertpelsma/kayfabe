@@ -139,8 +139,8 @@ Q35, and the QEMU guest agent. They require the stock NVIDIA 595.91.07 open
 kernel driver on both host and guests and the matching guest CUDA, NVENC,
 NVDEC, and NVML libraries. Use the NVIDIA Debian 13 driver repository for
 that version. The guest also needs Python 3, `pciutils`, and FFmpeg with
-`hevc_nvenc` and CUDA hardware decoding. Use matching FFmpeg builds for the
-native reference and guest checks.
+`hevc_nvenc` and CUDA hardware decoding. The runner records the FFmpeg builds on the host and guests. The output
+hashes must agree even when package revisions differ.
 
 Copy the two source files in [the benchmark probes](../../../../scripts/bench/probes/)
 to `/home/gputrial/trial` in each guest. Build them there with a C compiler.
@@ -168,9 +168,9 @@ the packaged QEMU executable and its hash, and the loaded NVIDIA version.
 
 The first run requires distinct GPU UUIDs and checks overlap of paired CUDA,
 DMA, NVENC, and NVDEC commands. It bounds the offset from guest UTC to host monotonic time with guest-agent
-samples before and after the run. It starts repeated commands in each paired
-stage and counts overlap between command intervals after accounting for the
-clock sample bounds. Command timing measures application execution. Both guests
+samples before and after the run. It repeats CUDA and DMA commands and checks overlap between individual
+command intervals after accounting for the clock sample bounds. Each guest
+opens one encoder and one hardware decoder per workload suite. Command timing measures application execution. Both guests
 check every value in a 1024-by-1024 FP32 matrix multiplication and every
 byte in a 64 MiB DMA round trip. The input depends on the guest and the word's
 offset. Both guests also run a
@@ -185,7 +185,7 @@ windows. Both guests write different markers at the same guest-visible
 PRAMIN, BAR1, and BAR2 addresses. Each guest must read its own values after
 both writes. The surviving guest repeats the read after peer teardown.
 
-On a native A2000 with the same driver and FFmpeg build, run
+On a native A2000 with the same driver, run
 `python3 workload_probe.py --native` to regenerate the reference hashes.
 The command prints the FFmpeg version and build options before the video
 checks. Keep its output with the guest results.
