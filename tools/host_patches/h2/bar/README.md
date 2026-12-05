@@ -69,13 +69,26 @@ Run `kf-h2 --bind-irqs 0 595.91.07 <vm-uuid> <control-device-name>` to bind
 the device core's MSI-X eventfds to that mediated device until standard
 input closes.
 
+## Verify trapped BAR0 registers
+
+Run `python3 exercise.py --vmid 9908 --register-probe /path/to/kf-h2`
+with the freshly built controller and module. The controller publishes
+Kayfabe's register shadow before the VM starts. VFIO serves reads from
+that shadow and queues writes for Kayfabe to handle. The probe reads the
+A2000 boot word `0x176000a1` and verifies that Kayfabe publishes each of
+256 writes back to the guest. The test uses the synthetic PCI identity.
+
 The in-process QEMU frontend uses ROM-device regions to serve BAR0 reads
 from mapped memory and dispatch writes to Kayfabe. Stock QEMU VFIO uses
-RAM-device regions for VFIO mmaps. Its emulated writes to those regions
-store directly into the mapping. The read-only BAR0 experiment below
-registered a writable KVM slot over a read-only host mapping and failed
-during guest execution. The mediated frontend needs a way to serve BAR0
-reads and deliver BAR0 writes without relying on QEMU's ROM-device API.
+RAM-device regions for VFIO mmaps. The read-only BAR0 experiment below
+registered a writable KVM slot over a read-only host mapping and failed.
+For initial H2 integration both BAR0 directions trap. The register probe
+does not wait for userspace before completing each VFIO access. In the
+test, 252 of 256 immediate reads returned the prior register word.
+Each polling read eventually returned the correct word. The real driver
+needs ordered readback for registers that affect initialization. The
+probe also leaves the timer, PRAMIN, BAR1/BAR2 aperture wiring, and guest
+RAM registration outside the register test.
 
 ## Install on a Proxmox test host
 

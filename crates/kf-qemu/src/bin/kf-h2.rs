@@ -6,19 +6,26 @@ use std::ffi::CString;
 use kf_linux_raw::{CharDevice, DevDir, ioctl};
 use kf_qemu::device::{Config, Device, MSIX_VECTORS, UNMAPPED_READS_ZERO_DEFAULT};
 
+#[path = "kf-h2/register_unsafe.rs"]
+mod register_unsafe;
+
 const MIB: u64 = 1024 * 1024;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    let (minor, driver, vm_id, control) = match args.as_slice() {
-        [mode, minor, driver, vm_id] if mode == "--describe" => (minor, driver, vm_id, None),
+    let (minor, driver, vm_id, control, serve) = match args.as_slice() {
+        [mode, minor, driver, vm_id] if mode == "--describe" => (minor, driver, vm_id, None, false),
         [mode, minor, driver, vm_id, control] if mode == "--bind-irqs" => {
-            (minor, driver, vm_id, Some(control.as_str()))
+            (minor, driver, vm_id, Some(control.as_str()), false)
+        }
+        [mode, minor, driver, vm_id, control] if mode == "--serve-registers" => {
+            (minor, driver, vm_id, Some(control.as_str()), true)
         }
         _ => {
             return Err(concat!(
                 "Usage: kf-h2 --describe GPU_MINOR GUEST_DRIVER VM_UUID\n",
-                "       kf-h2 --bind-irqs GPU_MINOR GUEST_DRIVER VM_UUID CONTROL_DEVICE_NAME",
+                "       kf-h2 --bind-irqs GPU_MINOR GUEST_DRIVER VM_UUID CONTROL_DEVICE_NAME\n",
+                "       kf-h2 --serve-registers GPU_MINOR GUEST_DRIVER VM_UUID CONTROL_DEVICE_NAME",
             )
             .into());
         }
@@ -46,8 +53,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         unmapped_reads_zero: UNMAPPED_READS_ZERO_DEFAULT,
     };
     let device = Device::realize(&config)?;
-    let result = if let Some(control) = control {
-        bind_irqs(&device, control)
+    let result = if let Some(name) = control {
+        let dev = DevDir::open(c"/dev")?;
+        let control = CharDevice::openat(&dev, &CString::new(name)?)?;
+        bind_irqs(&device, &control)?;
+        if serve {
+            return register_unsafe::serve(device, control);
+        }
+        println!("bound {MSIX_VECTORS} Kayfabe interrupt eventfds");
+        std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink())
+            .map(|_| ())
+            .map_err(Into::into)
     } else {
         describe(&device, &config);
         Ok(())
@@ -72,9 +88,7 @@ fn describe(device: &Device, config: &Config) {
     }
 }
 
-fn bind_irqs(device: &Device, control_name: &str) -> Result<(), Box<dyn std::error::Error>> {
-    let dev = DevDir::open(c"/dev")?;
-    let control = CharDevice::openat(&dev, &CString::new(control_name)?)?;
+fn bind_irqs(device: &Device, control: &CharDevice) -> Result<(), Box<dyn std::error::Error>> {
     let mut binding = [0; 8];
     let request = ioctl::write(b'K', 0x22, binding.len())?;
     for vector in 0..MSIX_VECTORS {
@@ -85,7 +99,5 @@ fn bind_irqs(device: &Device, control_name: &str) -> Result<(), Box<dyn std::err
         binding[4..].copy_from_slice(&fd.to_ne_bytes());
         control.ioctl(request, &mut binding, &mut [])?;
     }
-    println!("bound {MSIX_VECTORS} Kayfabe interrupt eventfds");
-    std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink())?;
     Ok(())
 }

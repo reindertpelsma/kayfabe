@@ -309,6 +309,7 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--dma", action="store_true")
     mode.add_argument("--irq", action="store_true")
+    mode.add_argument("--register-probe", type=Path)
     mode.add_argument("--doorbell", action="store_true")
     mode.add_argument("--mapped-doorbell", action="store_true")
     mode.add_argument("--gpu-bar-probe", type=Path)
@@ -320,6 +321,8 @@ def main():
         parser.error("--rm-probe requires --dma and an absolute executable path")
     if args.gpu_bar_probe is not None and not args.gpu_bar_probe.is_absolute():
         parser.error("--gpu-bar-probe requires an absolute executable path")
+    if args.register_probe is not None and not args.register_probe.is_absolute():
+        parser.error("--register-probe requires an absolute executable path")
     vmid = args.vmid
     if os.getuid() != 0 or socket.gethostname().split(".")[0] != "pve01":
         parser.error("Run as root on pve01")
@@ -347,6 +350,8 @@ def main():
             f" -object memory-backend-memfd,id=h2ram,size={int(memory)}M,share=on"
             " -machine memory-backend=h2ram"
         )
+    registers = None
+    registers_exit = None
     installed = False
     configured = False
     started = False
@@ -355,6 +360,8 @@ def main():
         run("modprobe", "mdev")
         run("modprobe", "vfio_iommu_type1")
         module_args = ["mapped_doorbell=1"] if args.mapped_doorbell else []
+        if args.register_probe:
+            module_args.append("register_bytes=16777216")
         if args.dkms:
             run("modprobe", MODULE, *module_args)
         else:
@@ -367,6 +374,16 @@ def main():
         wait_for(control.exists, "the H2 control device", timeout=10)
         os.chown(control, user.pw_uid, user.pw_gid)
         print(f"mdev {device_name}", flush=True)
+        if args.register_probe:
+            identity, = [line for line in config if line.startswith("smbios1: uuid=")]
+            vm_uuid = identity.removeprefix("smbios1: uuid=").split(",")[0]
+            registers = subprocess.Popen(
+                [str(args.register_probe), "--serve-registers", "0", "595.91.07",
+                 vm_uuid, control.name],
+                user=user.pw_uid, group=user.pw_gid, extra_groups=[],
+                stdout=subprocess.PIPE, text=True,
+            )
+            expect_reply(registers, "serving 16777216 BAR0 register bytes")
         run("qm", "set", vmid, "--args", qemu_arg)
         configured = True
         started = True
@@ -378,7 +395,11 @@ def main():
         print(f"VM {vmid} packaged QEMU {qemu}", flush=True)
         wait_for(lambda: run("qm", "guest", "cmd", vmid, "ping", timeout=8) == "",
                  "guest agent", timeout=60)
-        if args.irq:
+        if args.register_probe:
+            probe = (ROOT / "register_probe.py").read_text()
+            result = guest(vmid, "/usr/bin/python3", "-", script=probe)
+            print(result["out-data"], end="", flush=True)
+        elif args.irq:
             exercise_irq(vmid, user, control)
         elif args.dma:
             exercise_dma(vmid, user, control, args.rm_probe)
@@ -413,6 +434,12 @@ def main():
                 run("qm", "shutdown", vmid, "--timeout", "25", timeout=32)
             except (RuntimeError, subprocess.TimeoutExpired):
                 run("qm", "stop", vmid)
+        if registers is not None:
+            try:
+                registers_exit = registers.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                registers.kill()
+                registers_exit = registers.wait(timeout=8)
         if configured:
             if f"args: {qemu_arg}" not in run("qm", "config", vmid).splitlines():
                 raise RuntimeError("Trial QEMU argument changed during the test")
@@ -424,6 +451,10 @@ def main():
         if installed:
             events = run("journalctl", "-k", "--since", since, "--grep", MODULE, "--no-pager")
             print(events, end="", flush=True)
+    if args.register_probe:
+        if registers_exit != 0:
+            raise RuntimeError(f"BAR0 controller exited with status {registers_exit}")
+        return
     if args.irq:
         return
     if args.dma:

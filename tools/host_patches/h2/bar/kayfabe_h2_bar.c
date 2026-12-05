@@ -3,6 +3,7 @@
 // ABOUTME: Let a controller switch kernel-owned pages and revoke them on close.
 #include <linux/atomic.h>
 #include <linux/kdev_t.h>
+#include <linux/kfifo.h>
 #include <linux/fs.h>
 #include <linux/iommu.h>
 #include <linux/mdev.h>
@@ -13,17 +14,22 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/pci.h>
+#include <linux/sizes.h>
 #include <linux/srcu.h>
 #include <linux/uaccess.h>
 #include <linux/unaligned.h>
 #include <linux/uuid.h>
 #include <linux/vfio.h>
+#include <linux/vmalloc.h>
 
 #define H2_NAME "kayfabe_h2_bar"
 #define H2_DEVICE_COUNT 2
 #define H2_DEVICE_ID 0xf2a0
 #define H2_BAR_OFFSET PAGE_SIZE
 #define H2_DOORBELL_OFFSET (2 * PAGE_SIZE)
+#define H2_REGISTER_OFFSET SZ_128M
+#define H2_REGISTER_QUEUE_DEPTH 1024
+#define H2_REGISTER_READY _IOW('K', 0x23, __u32)
 #define H2_MSIX_OFFSET (3 * PAGE_SIZE)
 #define H2_MSIX_CAP 0x40
 #define H2_MSIX_VECTORS 32
@@ -35,6 +41,12 @@
 #define H2_MAP_GPU_PAGE _IOW('K', 0x21, __u64)
 #define H2_NVIDIA_MAJOR 195
 #define H2_NVIDIA_CTL_MINOR 255
+
+struct h2_register_write {
+	__u32 offset;
+	__u32 width;
+	__u64 value;
+};
 
 struct h2_irq_binding {
 	__u32 vector;
@@ -56,6 +68,13 @@ struct h2_bar {
 	char control_name[sizeof(H2_NAME) + UUID_STRING_LEN + 1];
 	struct mutex control_lock;
 	struct mutex config_lock;
+	struct mutex register_reader;
+	spinlock_t register_lock;
+	wait_queue_head_t register_wait;
+	DECLARE_KFIFO(register_writes, struct h2_register_write, H2_REGISTER_QUEUE_DEPTH);
+	void *register_shadow;
+	bool register_ready;
+	bool register_failed;
 	struct mutex irq_lock;
 	struct eventfd_ctx *irqs[H2_MSIX_VECTORS];
 	struct virqfd *irq_sources[H2_MSIX_VECTORS];
@@ -81,6 +100,8 @@ struct h2_bar {
 static atomic_t available = ATOMIC_INIT(H2_DEVICE_COUNT);
 static bool mapped_doorbell;
 module_param(mapped_doorbell, bool, 0400);
+static unsigned int register_bytes;
+module_param(register_bytes, uint, 0400);
 
 static struct h2_bar *to_h2_bar(struct vfio_device *vdev)
 {
@@ -398,6 +419,40 @@ static int h2_bind_irq(struct h2_bar *bar, void __user *user)
 	return ret;
 }
 
+static int h2_register_start(struct h2_bar *bar, void __user *user)
+{
+	u32 bytes;
+	int ret = 0;
+
+	if (get_user(bytes, (__u32 __user *)user))
+		return -EFAULT;
+	if (bytes != register_bytes)
+		return -EINVAL;
+
+	mutex_lock(&bar->control_lock);
+	spin_lock(&bar->register_lock);
+	if (!bar->register_shadow || bar->removed)
+		ret = -ENODEV;
+	else if (bar->register_ready)
+		ret = -EBUSY;
+	else {
+		kfifo_reset(&bar->register_writes);
+		bar->register_failed = false;
+		bar->register_ready = true;
+	}
+	spin_unlock(&bar->register_lock);
+	mutex_unlock(&bar->control_lock);
+	return ret;
+}
+
+static void h2_register_stop(struct h2_bar *bar)
+{
+	spin_lock(&bar->register_lock);
+	bar->register_ready = false;
+	spin_unlock(&bar->register_lock);
+	wake_up_interruptible(&bar->register_wait);
+}
+
 static long h2_control_ioctl(struct file *file, unsigned int cmd,
 			    unsigned long arg)
 {
@@ -406,6 +461,8 @@ static long h2_control_ioctl(struct file *file, unsigned int cmd,
 	u64 iova;
 	int ret;
 
+	if (cmd == H2_REGISTER_READY)
+		return h2_register_start(bar, (void __user *)arg);
 	if (cmd == H2_BIND_IRQ)
 		return h2_bind_irq(bar, (void __user *)arg);
 	if (cmd != H2_PIN_DMA_PAGE && cmd != H2_MAP_GPU_PAGE)
@@ -442,8 +499,59 @@ static long h2_control_ioctl(struct file *file, unsigned int cmd,
 	return ret;
 }
 
+static ssize_t h2_control_read(struct file *file, char __user *buf,
+			       size_t count, loff_t *pos)
+{
+	struct h2_bar *bar = file->private_data;
+	struct h2_register_write write;
+	int ret;
+
+	if (!bar->register_shadow || count != sizeof(write))
+		return -EINVAL;
+	ret = mutex_lock_interruptible(&bar->register_reader);
+	if (ret)
+		return ret;
+	ret = wait_event_interruptible(bar->register_wait,
+		!READ_ONCE(bar->register_ready) ||
+		READ_ONCE(bar->register_failed) || !kfifo_is_empty(&bar->register_writes));
+	if (ret)
+		goto out;
+	spin_lock(&bar->register_lock);
+	if (bar->register_failed)
+		ret = -EOVERFLOW;
+	else if (!bar->register_ready) {
+		spin_unlock(&bar->register_lock);
+		goto out;
+	} else if (!kfifo_peek(&bar->register_writes, &write))
+		ret = -EAGAIN;
+	spin_unlock(&bar->register_lock);
+	if (ret)
+		goto out;
+	if (copy_to_user(buf, &write, sizeof(write))) {
+		ret = -EFAULT;
+		goto out;
+	}
+	spin_lock(&bar->register_lock);
+	kfifo_skip(&bar->register_writes);
+	spin_unlock(&bar->register_lock);
+	ret = sizeof(write);
+out:
+	mutex_unlock(&bar->register_reader);
+	return ret;
+}
+
 static int h2_control_mmap(struct file *file, struct vm_area_struct *vma)
 {
+	struct h2_bar *bar = file->private_data;
+
+	if (bar->register_shadow && !vma->vm_pgoff &&
+	    vma->vm_end - vma->vm_start == register_bytes) {
+		if (!(vma->vm_flags & VM_SHARED) || (vma->vm_flags & VM_EXEC))
+			return -EINVAL;
+		vm_flags_clear(vma, VM_MAYEXEC);
+		vm_flags_set(vma, VM_DONTCOPY | VM_DONTEXPAND | VM_DONTDUMP);
+		return remap_vmalloc_range(vma, bar->register_shadow, 0);
+	}
 	if (vma->vm_pgoff > (mapped_doorbell ? 1 : 0) ||
 	    vma->vm_end - vma->vm_start != PAGE_SIZE ||
 	    !(vma->vm_flags & VM_SHARED) || (vma->vm_flags & VM_EXEC))
@@ -484,6 +592,7 @@ static int h2_control_release(struct inode *inode, struct file *file)
 	struct h2_bar *bar = file->private_data;
 
 	mutex_lock(&bar->control_lock);
+	h2_register_stop(bar);
 	h2_clear_irq_sources(bar);
 	h2_revoke_dma(bar);
 	if (!bar->removed)
@@ -497,6 +606,7 @@ static int h2_control_release(struct inode *inode, struct file *file)
 static const struct file_operations h2_control_ops = {
 	.owner = THIS_MODULE,
 	.open = h2_control_open,
+	.read = h2_control_read,
 	.write = h2_control_write,
 	.unlocked_ioctl = h2_control_ioctl,
 	.mmap = h2_control_mmap,
@@ -509,12 +619,66 @@ static bool h2_msix_access(loff_t pos, size_t count)
 		count <= H2_MSIX_OFFSET + H2_MSIX_SIZE - pos;
 }
 
+static bool h2_register_access(loff_t pos)
+{
+	return pos >= H2_REGISTER_OFFSET &&
+		pos - H2_REGISTER_OFFSET < register_bytes;
+}
+
+static bool h2_register_valid(loff_t pos, size_t count)
+{
+	return (count == 1 || count == 2 || count == 4 || count == 8) &&
+		IS_ALIGNED(pos, count) && count <= register_bytes - pos;
+}
+
+static ssize_t h2_register_write(struct h2_bar *bar, const char __user *buf,
+				 size_t count, loff_t *pos)
+{
+	struct h2_register_write write = {};
+	__le64 value = 0;
+	int ret;
+
+	write.offset = *pos - H2_REGISTER_OFFSET;
+	if (!h2_register_valid(write.offset, count))
+		return -EINVAL;
+	if (copy_from_user(&value, buf, count))
+		return -EFAULT;
+	write.width = count;
+	write.value = le64_to_cpu(value);
+
+	spin_lock(&bar->register_lock);
+	if (!bar->register_ready)
+		ret = -ENODEV;
+	else if (bar->register_failed || !kfifo_put(&bar->register_writes, write)) {
+		bar->register_failed = true;
+		ret = -EOVERFLOW;
+	} else {
+		*pos += count;
+		ret = count;
+	}
+	spin_unlock(&bar->register_lock);
+	wake_up_interruptible(&bar->register_wait);
+	return ret;
+}
+
 static ssize_t h2_read(struct vfio_device *vdev, char __user *buf,
 		       size_t count, loff_t *pos)
 {
 	struct h2_bar *bar = to_h2_bar(vdev);
 	ssize_t ret;
 
+	if (h2_register_access(*pos)) {
+		loff_t offset = *pos - H2_REGISTER_OFFSET;
+
+		if (!h2_register_valid(offset, count))
+			return -EINVAL;
+		if (!READ_ONCE(bar->register_ready))
+			return -ENODEV;
+		if (copy_to_user(buf, bar->register_shadow + offset, count))
+			return -EFAULT;
+		*pos += count;
+		return count;
+	}
 	if (*pos == H2_DOORBELL_OFFSET) {
 		__le32 *reg = page_address(bar->pages[H2_DOORBELL_PAGE]);
 		__le32 value = READ_ONCE(*reg);
@@ -563,6 +727,9 @@ static ssize_t h2_write(struct vfio_device *vdev, const char __user *buf,
 	size_t i;
 	u32 addr;
 
+	if (h2_register_access(*pos))
+		return h2_register_write(bar, buf, count, pos);
+
 	if (*pos == H2_DOORBELL_OFFSET) {
 		__le32 *reg = page_address(bar->pages[H2_DOORBELL_PAGE]);
 		__le32 value;
@@ -598,7 +765,8 @@ static ssize_t h2_write(struct vfio_device *vdev, const char __user *buf,
 			   (PCI_COMMAND_MEMORY | PCI_COMMAND_INTX_DISABLE),
 			   bar->config + PCI_COMMAND);
 	addr = get_unaligned_le32(bar->config + PCI_BASE_ADDRESS_0);
-	put_unaligned_le32(addr & PAGE_MASK, bar->config + PCI_BASE_ADDRESS_0);
+	put_unaligned_le32(addr & ~(register_bytes ? register_bytes - 1 : PAGE_SIZE - 1),
+			   bar->config + PCI_BASE_ADDRESS_0);
 	addr = get_unaligned_le32(bar->config + PCI_BASE_ADDRESS_1);
 	put_unaligned_le32(addr & PAGE_MASK, bar->config + PCI_BASE_ADDRESS_1);
 	addr = get_unaligned_le32(bar->config + PCI_BASE_ADDRESS_5);
@@ -626,6 +794,7 @@ static void h2_vfio_close(struct vfio_device *vdev)
 	struct h2_bar *bar = to_h2_bar(vdev);
 
 	mutex_lock(&bar->control_lock);
+	h2_register_stop(bar);
 	h2_clear_irqs(bar);
 	h2_clear_irq_sources(bar);
 	mutex_unlock(&bar->control_lock);
@@ -745,8 +914,8 @@ static int h2_region_info(struct vfio_device *vdev,
 		info->flags = VFIO_REGION_INFO_FLAG_READ | VFIO_REGION_INFO_FLAG_WRITE;
 		if (mapped_doorbell)
 			info->flags |= VFIO_REGION_INFO_FLAG_MMAP;
-		info->size = PAGE_SIZE;
-		info->offset = H2_DOORBELL_OFFSET;
+		info->size = register_bytes ?: PAGE_SIZE;
+		info->offset = register_bytes ? H2_REGISTER_OFFSET : H2_DOORBELL_OFFSET;
 	} else if (info->index == VFIO_PCI_BAR1_REGION_INDEX) {
 		info->flags = VFIO_REGION_INFO_FLAG_READ | VFIO_REGION_INFO_FLAG_MMAP;
 		info->size = PAGE_SIZE;
@@ -776,6 +945,15 @@ static int h2_vfio_init(struct vfio_device *vdev)
 			goto free_pages;
 		memset(page_address(bar->pages[slot]), values[slot], PAGE_SIZE);
 	}
+	if (register_bytes) {
+		bar->register_shadow = vmalloc_user(register_bytes);
+		if (!bar->register_shadow)
+			goto free_pages;
+	}
+	mutex_init(&bar->register_reader);
+	spin_lock_init(&bar->register_lock);
+	init_waitqueue_head(&bar->register_wait);
+	INIT_KFIFO(bar->register_writes);
 	RCU_INIT_POINTER(bar->bar_page, bar->pages[0]);
 	mutex_init(&bar->control_lock);
 	mutex_init(&bar->config_lock);
@@ -803,6 +981,7 @@ static void h2_vfio_release(struct vfio_device *vdev)
 	struct h2_bar *bar = to_h2_bar(vdev);
 	int slot;
 
+	vfree(bar->register_shadow);
 	cleanup_srcu_struct(&bar->bar_srcu);
 	for (slot = 0; slot < H2_PAGES; slot++)
 		__free_page(bar->pages[slot]);
@@ -871,6 +1050,7 @@ static void h2_remove(struct mdev_device *mdev)
 
 	misc_deregister(&bar->control);
 	mutex_lock(&bar->control_lock);
+	h2_register_stop(bar);
 	h2_clear_irq_sources(bar);
 	h2_revoke_dma(bar);
 	h2_select_page(bar, 0);
@@ -916,6 +1096,11 @@ static struct device *h2_root;
 static int __init h2_init(void)
 {
 	int ret;
+
+	if (register_bytes && (register_bytes <= PAGE_SIZE ||
+	    register_bytes > H2_REGISTER_OFFSET || !is_power_of_2(register_bytes) ||
+	    mapped_doorbell))
+		return -EINVAL;
 
 	ret = mdev_register_driver(&h2_driver);
 	if (ret)
