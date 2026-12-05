@@ -1,7 +1,7 @@
 //! ABOUTME: Open the Kayfabe GPU device for a standalone H2 controller.
 //! ABOUTME: Derive the mediated-device layout and attach Kayfabe interrupt sources.
 
-use std::ffi::CString;
+use std::{ffi::CString, path::Path};
 
 use kf_linux_raw::{CharDevice, DevDir, ioctl};
 use kf_qemu::device::{Config, Device, MSIX_VECTORS, UNMAPPED_READS_ZERO_DEFAULT};
@@ -11,38 +11,46 @@ mod register_unsafe;
 
 const MIB: u64 = 1024 * 1024;
 
+enum Mode<'a> {
+    Describe,
+    BindIrqs(&'a str),
+    Serve {
+        control: &'a str,
+        windows: bool,
+        nvidia: bool,
+        ram: Option<(&'a Path, u64)>,
+    },
+}
+
+const USAGE: &str = concat!(
+    "Usage: kf-h2 --describe GPU_MINOR GUEST_DRIVER VM_UUID\n",
+    "       kf-h2 --bind-irqs GPU_MINOR GUEST_DRIVER VM_UUID CONTROL_DEVICE_NAME\n",
+    "       kf-h2 (--serve-registers | --serve-windows | --serve-nvidia) GPU_MINOR GUEST_DRIVER VM_UUID CONTROL_DEVICE_NAME [RAM_FILE LOW_RAM_BYTES]",
+);
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    let (minor, driver, vm_id, control, serve, ram) = match args.as_slice() {
-        [mode, minor, driver, vm_id] if mode == "--describe" => {
-            (minor, driver, vm_id, None, false, None)
+    let [mode, minor, driver, vm_id, options @ ..] = args.as_slice() else {
+        return Err(USAGE.into());
+    };
+    let mode = match (mode.as_str(), options) {
+        ("--describe", []) => Mode::Describe,
+        ("--bind-irqs", [control]) => Mode::BindIrqs(control),
+        ("--serve-registers" | "--serve-windows", [control]) => Mode::Serve {
+            control,
+            windows: mode == "--serve-windows",
+            nvidia: false,
+            ram: None,
+        },
+        ("--serve-registers" | "--serve-windows" | "--serve-nvidia", [control, backing, low]) => {
+            Mode::Serve {
+                control,
+                windows: mode != "--serve-registers",
+                nvidia: mode == "--serve-nvidia",
+                ram: Some((Path::new(backing), low.parse()?)),
+            }
         }
-        [mode, minor, driver, vm_id, control] if mode == "--bind-irqs" => {
-            (minor, driver, vm_id, Some(control.as_str()), false, None)
-        }
-        [mode, minor, driver, vm_id, control] if mode == "--serve-registers" => {
-            (minor, driver, vm_id, Some(control.as_str()), true, None)
-        }
-        [mode, minor, driver, vm_id, control, backing, low_bytes]
-            if mode == "--serve-registers" =>
-        {
-            (
-                minor,
-                driver,
-                vm_id,
-                Some(control.as_str()),
-                true,
-                Some((std::path::Path::new(backing), low_bytes.parse()?)),
-            )
-        }
-        _ => {
-            return Err(concat!(
-                "Usage: kf-h2 --describe GPU_MINOR GUEST_DRIVER VM_UUID\n",
-                "       kf-h2 --bind-irqs GPU_MINOR GUEST_DRIVER VM_UUID CONTROL_DEVICE_NAME\n",
-                "       kf-h2 --serve-registers GPU_MINOR GUEST_DRIVER VM_UUID CONTROL_DEVICE_NAME [RAM_FILE LOW_RAM_BYTES]",
-            )
-            .into());
-        }
+        _ => return Err(USAGE.into()),
     };
 
     let config = Config {
@@ -67,23 +75,43 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         unmapped_reads_zero: UNMAPPED_READS_ZERO_DEFAULT,
     };
     let device = Device::realize(&config)?;
-    let result = if let Some(name) = control {
-        let dev = DevDir::open(c"/dev")?;
-        let control = CharDevice::openat(&dev, &CString::new(name)?)?;
-        bind_irqs(&device, &control)?;
-        if serve {
-            return register_unsafe::serve(device, control, ram);
+    let result = match mode {
+        Mode::Describe => {
+            describe(&device, &config);
+            Ok(())
         }
-        println!("bound {MSIX_VECTORS} Kayfabe interrupt eventfds");
-        std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink())
-            .map(|_| ())
-            .map_err(Into::into)
-    } else {
-        describe(&device, &config);
-        Ok(())
+        Mode::BindIrqs(name) => {
+            let control = open_control(name)?;
+            bind_irqs(&device, &control)?;
+            println!("bound {MSIX_VECTORS} Kayfabe interrupt eventfds");
+            std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink())
+                .map(|_| ())
+                .map_err(Into::into)
+        }
+        Mode::Serve {
+            control,
+            windows,
+            nvidia,
+            ram,
+        } => {
+            let control = open_control(control)?;
+            bind_irqs(&device, &control)?;
+            return register_unsafe::serve(
+                device,
+                control,
+                ram,
+                windows.then_some((config.bar1_bytes, config.bar2_bytes)),
+                nvidia,
+            );
+        }
     };
     device.stop();
     result
+}
+
+fn open_control(name: &str) -> Result<CharDevice, Box<dyn std::error::Error>> {
+    let dev = DevDir::open(c"/dev")?;
+    Ok(CharDevice::openat(&dev, &CString::new(name)?)?)
 }
 
 fn describe(device: &Device, config: &Config) {

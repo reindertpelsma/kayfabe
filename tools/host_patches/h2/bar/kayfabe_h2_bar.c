@@ -4,7 +4,11 @@
 #include <linux/atomic.h>
 #include <linux/kdev_t.h>
 #include <linux/kfifo.h>
+#include <linux/kref.h>
+#include <linux/sched/mm.h>
+#include <linux/shmem_fs.h>
 #include <linux/fs.h>
+#include <linux/io.h>
 #include <linux/iommu.h>
 #include <linux/mdev.h>
 #include <linux/miscdevice.h>
@@ -28,6 +32,15 @@
 #define H2_BAR_OFFSET PAGE_SIZE
 #define H2_DOORBELL_OFFSET (2 * PAGE_SIZE)
 #define H2_REGISTER_OFFSET SZ_128M
+#define H2_BAR1_OFFSET SZ_256M
+#define H2_BAR3_OFFSET SZ_512M
+#define H2_WINDOWS 3
+#define H2_BIND_WINDOW _IOW('K', 0x24, struct h2_window_binding)
+#define H2_BIND_TIMER _IOW('K', 0x25, struct h2_timer_binding)
+#define H2_PCI_IDENTITY _IOW('K', 0x26, struct h2_pci_identity)
+#define H2_REGISTER_APPLIED _IOW('K', 0x27, __u64)
+#define H2_PRAMIN_TIMEOUT_MS 500
+#define H2_EXP_CAP (0x84 - PCI_EXP_LNKCAP)
 #define H2_REGISTER_QUEUE_DEPTH 1024
 #define H2_WRITEBACK_RULES 3
 #define H2_REGISTER_READY _IOW('K', 0x23, struct h2_register_config)
@@ -52,6 +65,8 @@ struct h2_writeback_rule {
 struct h2_register_config {
 	__u32 bytes;
 	__u32 count;
+	__u32 pramin_register;
+	__u32 invalidate_register;
 	struct h2_writeback_rule rules[H2_WRITEBACK_RULES];
 };
 
@@ -65,11 +80,46 @@ struct h2_register_write {
 	__u32 offset;
 	__u32 width;
 	__u64 value;
+	__u64 ticket;
 };
 
 struct h2_irq_binding {
 	__u32 vector;
 	__s32 fd;
+};
+
+struct h2_window_binding {
+	__u64 address;
+	__u64 size;
+	__u32 index;
+	__u32 bar_offset;
+};
+
+struct h2_window {
+	struct kref refs;
+	struct mmu_interval_notifier interval;
+	struct h2_bar *bar;
+	unsigned long address;
+	unsigned long size;
+	u64 offset;
+	spinlock_t lock;
+};
+
+struct h2_pci_identity {
+	__u16 vendor;
+	__u16 device;
+	__u16 subsystem_vendor;
+	__u16 subsystem;
+	__u32 class_revision;
+	__u32 link_cap;
+};
+
+struct h2_timer_binding {
+	__u64 address;
+	__u32 base;
+	__u32 low;
+	__u32 high;
+	__u32 usermode;
 };
 
 struct h2_gpu_view {
@@ -79,6 +129,9 @@ struct h2_gpu_view {
 	unsigned long pfn;
 	pgprot_t prot;
 	bool valid;
+	bool timer;
+	void __iomem *timer_io;
+	struct h2_timer_binding timer_binding;
 };
 
 struct h2_bar {
@@ -94,6 +147,10 @@ struct h2_bar {
 	void *register_shadow;
 	struct h2_writeback writebacks[H2_WRITEBACK_RULES];
 	unsigned int writeback_count;
+	u32 pramin_register;
+	u32 invalidate_register;
+	u64 register_issued;
+	atomic64_t register_applied;
 	bool register_started;
 	bool register_ready;
 	bool register_failed;
@@ -106,6 +163,9 @@ struct h2_bar {
 	struct page __rcu *bar_page;
 	struct page __rcu *dma_page;
 	struct h2_gpu_view __rcu *gpu_view;
+	struct h2_gpu_view __rcu *timer_view;
+	struct h2_window __rcu *windows[H2_WINDOWS];
+	bool windows_sealed;
 	struct address_space *control_mapping;
 	dma_addr_t dma_iova;
 	atomic64_t faults;
@@ -154,7 +214,10 @@ static bool h2_gpu_invalidate(struct mmu_interval_notifier *interval,
 	mmu_interval_set_seq(interval, seq);
 	WRITE_ONCE(view->valid, false);
 	spin_unlock(&view->lock);
-	h2_zap_bar(view->bar);
+	if (view->timer)
+		synchronize_srcu(&view->bar->bar_srcu);
+	else
+		h2_zap_bar(view->bar);
 	pr_info(H2_NAME ": revoked source GPU mapping\n");
 	return true;
 }
@@ -217,19 +280,20 @@ out:
 	return ret;
 }
 
-static int h2_map_gpu_page(struct h2_bar *bar, u64 address)
+static struct h2_gpu_view *h2_open_gpu_view(struct h2_bar *bar, u64 address, bool timer)
 {
 	struct h2_gpu_view *view;
 	int ret;
 
 	if (!current->mm || !IS_ALIGNED(address, PAGE_SIZE) ||
 	    address > TASK_SIZE - PAGE_SIZE)
-		return -EINVAL;
+		return ERR_PTR(-EINVAL);
 
 	view = kzalloc(sizeof(*view), GFP_KERNEL);
 	if (!view)
-		return -ENOMEM;
+		return ERR_PTR(-ENOMEM);
 	view->bar = bar;
+	view->timer = timer;
 	spin_lock_init(&view->lock);
 	ret = mmu_interval_notifier_insert(&view->interval, current->mm, address,
 					  PAGE_SIZE, &h2_gpu_interval_ops);
@@ -240,14 +304,118 @@ static int h2_map_gpu_page(struct h2_bar *bar, u64 address)
 		mmu_interval_notifier_remove(&view->interval);
 		goto free_view;
 	}
-
-	h2_set_gpu_view(bar, view);
-	pr_info(H2_NAME ": exposed one controller-owned NVIDIA page in BAR1\n");
-	return 0;
+	return view;
 
 free_view:
 	kfree(view);
+	return ERR_PTR(ret);
+}
+
+static int h2_map_gpu_page(struct h2_bar *bar, u64 address)
+{
+	struct h2_gpu_view *view = h2_open_gpu_view(bar, address, false);
+
+	if (IS_ERR(view))
+		return PTR_ERR(view);
+	h2_set_gpu_view(bar, view);
+	pr_info(H2_NAME ": exposed one controller-owned NVIDIA page in BAR1\n");
+	return 0;
+}
+
+static bool h2_timer_is_bar0(struct h2_gpu_view *view, u32 offset)
+{
+	struct pci_dev *gpu = NULL;
+	phys_addr_t physical = PFN_PHYS(view->pfn);
+
+	while ((gpu = pci_get_device(PCI_VENDOR_ID_NVIDIA, PCI_ANY_ID, gpu))) {
+		if ((pci_resource_flags(gpu, 0) & IORESOURCE_MEM) &&
+		    pci_resource_len(gpu, 0) >= (u64)offset + PAGE_SIZE &&
+		    pci_resource_start(gpu, 0) + offset == physical) {
+			pci_dev_put(gpu);
+			return true;
+		}
+	}
+	return false;
+}
+
+static int h2_bind_timer(struct h2_bar *bar, void __user *user)
+{
+	struct h2_timer_binding binding;
+	struct h2_gpu_view *view;
+	int ret = -EINVAL;
+
+	if (copy_from_user(&binding, user, sizeof(binding)))
+		return -EFAULT;
+	if (!register_bytes || !IS_ALIGNED(binding.base, PAGE_SIZE) ||
+	    !IS_ALIGNED(binding.usermode, PAGE_SIZE) ||
+	    !IS_ALIGNED(binding.low, sizeof(u32)) ||
+	    !IS_ALIGNED(binding.high, sizeof(u32)) ||
+	    binding.base >= register_bytes || binding.usermode >= register_bytes ||
+	    binding.low >= PAGE_SIZE || binding.high >= PAGE_SIZE)
+		return -EINVAL;
+
+	mutex_lock(&bar->control_lock);
+	if (bar->removed || bar->windows_sealed || rcu_access_pointer(bar->timer_view))
+		goto out;
+	view = h2_open_gpu_view(bar, binding.address, true);
+	if (IS_ERR(view)) {
+		ret = PTR_ERR(view);
+		goto out;
+	}
+	if (!h2_timer_is_bar0(view, binding.base))
+		goto free_view;
+	view->timer_io = ioremap(PFN_PHYS(view->pfn), PAGE_SIZE);
+	if (!view->timer_io) {
+		ret = -ENOMEM;
+		goto free_view;
+	}
+	view->timer_binding = binding;
+	rcu_assign_pointer(bar->timer_view, view);
+	mutex_unlock(&bar->control_lock);
+	return 0;
+free_view:
+	mmu_interval_notifier_remove(&view->interval);
+	kfree(view);
+out:
+	mutex_unlock(&bar->control_lock);
 	return ret;
+}
+
+static void h2_clear_timer(struct h2_bar *bar)
+{
+	struct h2_gpu_view *view = rcu_access_pointer(bar->timer_view);
+
+	if (!view)
+		return;
+	RCU_INIT_POINTER(bar->timer_view, NULL);
+	synchronize_srcu(&bar->bar_srcu);
+	mmu_interval_notifier_remove(&view->interval);
+	iounmap(view->timer_io);
+	kfree(view);
+}
+
+static bool h2_read_timer(struct h2_bar *bar, u32 offset, __le32 *value)
+{
+	struct h2_gpu_view *view;
+	struct h2_timer_binding *binding;
+	int index;
+	bool found = false;
+
+	index = srcu_read_lock(&bar->bar_srcu);
+	view = srcu_dereference(bar->timer_view, &bar->bar_srcu);
+	if (!view || !READ_ONCE(view->valid))
+		goto out;
+	binding = &view->timer_binding;
+	if (offset == binding->base + binding->low || offset == binding->usermode + 0x80) {
+		*value = cpu_to_le32(readl(view->timer_io + binding->low));
+		found = true;
+	} else if (offset == binding->base + binding->high || offset == binding->usermode + 0x84) {
+		*value = cpu_to_le32(readl(view->timer_io + binding->high));
+		found = true;
+	}
+out:
+	srcu_read_unlock(&bar->bar_srcu, index);
+	return found;
 }
 
 /* The controller serializes switches. A fault never waits for the controller. */
@@ -269,6 +437,167 @@ static pgprot_t h2_gpu_prot(pgprot_t source, pgprot_t target)
 	return pgprot_modify(source, target);
 #endif
 }
+
+static void h2_window_zap(struct h2_window *window)
+{
+	struct h2_bar *bar = window->bar;
+
+	synchronize_srcu(&bar->bar_srcu);
+	unmap_mapping_range(bar->vdev.inode->i_mapping, window->offset,
+			    window->size, 1);
+}
+
+static bool h2_window_invalidate(struct mmu_interval_notifier *interval,
+				 const struct mmu_notifier_range *range,
+				 unsigned long seq)
+{
+	struct h2_window *window = container_of(interval, struct h2_window, interval);
+
+	if (!mmu_notifier_range_blockable(range))
+		return false;
+	spin_lock(&window->lock);
+	mmu_interval_set_seq(interval, seq);
+	spin_unlock(&window->lock);
+	h2_window_zap(window);
+	return true;
+}
+
+static const struct mmu_interval_notifier_ops h2_window_ops = {
+	.invalidate = h2_window_invalidate,
+};
+
+static void h2_window_release(struct kref *refs)
+{
+	struct h2_window *window = container_of(refs, struct h2_window, refs);
+
+	mmu_interval_notifier_remove(&window->interval);
+	kfree(window);
+}
+
+static void h2_clear_windows(struct h2_bar *bar)
+{
+	unsigned int i;
+
+	for (i = 0; i < H2_WINDOWS; i++) {
+		struct h2_window *window = rcu_access_pointer(bar->windows[i]);
+
+		if (!window)
+			continue;
+		RCU_INIT_POINTER(bar->windows[i], NULL);
+		h2_window_zap(window);
+		kref_put(&window->refs, h2_window_release);
+	}
+}
+
+static bool h2_nvidia_mapping(struct file *file)
+{
+	struct inode *inode;
+
+	if (!file)
+		return false;
+	inode = file_inode(file);
+	return S_ISCHR(inode->i_mode) && MAJOR(inode->i_rdev) == H2_NVIDIA_MAJOR &&
+		MINOR(inode->i_rdev) < H2_NVIDIA_CTL_MINOR;
+}
+
+/* The source VMA remains locked until after the destination PTE is installed. */
+static vm_fault_t h2_window_insert(struct h2_window *window, struct vm_fault *vmf,
+				    unsigned long address, unsigned long seq,
+				    unsigned int slot, bool *retry)
+{
+	struct h2_bar *bar = window->bar;
+	struct mm_struct *mm = window->interval.mm;
+	struct vm_area_struct *vma = vma_lookup(mm, address);
+	struct follow_pfnmap_args args = { .vma = vma, .address = address };
+	struct page *page = NULL;
+	unsigned long pfn;
+	pgprot_t prot;
+	int index;
+	vm_fault_t result = VM_FAULT_SIGBUS;
+
+	if (!vma || !(vma->vm_flags & VM_WRITE) || !(vma->vm_flags & VM_SHARED))
+		return VM_FAULT_SIGBUS;
+	if (vma->vm_flags & VM_PFNMAP) {
+		if (!h2_nvidia_mapping(vma->vm_file) || follow_pfnmap_start(&args))
+			return VM_FAULT_SIGBUS;
+		pfn = args.pfn;
+		prot = args.pgprot;
+		if (!args.special || !args.writable || pfn_valid(pfn)) {
+			follow_pfnmap_end(&args);
+			return VM_FAULT_SIGBUS;
+		}
+		follow_pfnmap_end(&args);
+	} else {
+		if (!shmem_file(vma->vm_file) ||
+		    get_user_pages_remote(mm, address, 1, FOLL_WRITE, &page, NULL) != 1)
+			return VM_FAULT_SIGBUS;
+		pfn = page_to_pfn(page);
+		prot = vma->vm_page_prot;
+	}
+
+	index = srcu_read_lock(&bar->bar_srcu);
+	spin_lock(&window->lock);
+	*retry = mmu_interval_read_retry(&window->interval, seq);
+	spin_unlock(&window->lock);
+	if (!*retry && srcu_dereference(bar->windows[slot], &bar->bar_srcu) == window)
+		result = vmf_insert_pfn_prot(vmf->vma, vmf->address, pfn,
+			h2_gpu_prot(prot, vmf->vma->vm_page_prot));
+	srcu_read_unlock(&bar->bar_srcu, index);
+	if (page)
+		put_page(page);
+	return result;
+}
+
+static vm_fault_t h2_window_fault(struct vm_fault *vmf)
+{
+	struct h2_bar *bar = vmf->vma->vm_private_data;
+	u64 offset = (u64)vmf->pgoff << PAGE_SHIFT;
+	struct h2_window *window = NULL;
+	struct mm_struct *mm;
+	unsigned long seq;
+	unsigned int i, attempt;
+	int index;
+	bool retry;
+	vm_fault_t result = VM_FAULT_SIGBUS;
+
+	index = srcu_read_lock(&bar->bar_srcu);
+	for (i = 0; i < H2_WINDOWS; i++) {
+		window = srcu_dereference(bar->windows[i], &bar->bar_srcu);
+		if (window && offset >= window->offset && offset - window->offset < window->size) {
+			kref_get(&window->refs);
+			break;
+		}
+	}
+	srcu_read_unlock(&bar->bar_srcu, index);
+	if (i == H2_WINDOWS)
+		return VM_FAULT_SIGBUS;
+
+	mm = window->interval.mm;
+	if (!mmget_not_zero(mm))
+		goto put;
+	/*
+	 * Source MAP_FIXED can invalidate while holding mmap_lock for write.
+	 * Take that lock before entering the SRCU section it waits for.
+	 */
+	for (attempt = 0; attempt < 8; attempt++) {
+		retry = false;
+		seq = mmu_interval_read_begin(&window->interval);
+		mmap_read_lock(mm);
+		result = h2_window_insert(window, vmf,
+			window->address + offset - window->offset, seq, i, &retry);
+		mmap_read_unlock(mm);
+		if (!retry)
+			break;
+	}
+	mmput_async(mm);
+put:
+	kref_put(&window->refs, h2_window_release);
+	return result;
+}
+
+static const struct vm_operations_struct h2_window_vm_ops = {
+	.fault = h2_window_fault,
+};
 
 static vm_fault_t h2_fault(struct vm_fault *vmf)
 {
@@ -358,6 +687,28 @@ static int h2_mmap(struct vfio_device *vdev, struct vm_area_struct *vma)
 	/* VFIO gives both device FD interfaces this per-device mapping. */
 	if (vma->vm_file->f_mapping != vdev->inode->i_mapping)
 		return -EINVAL;
+	if (register_bytes) {
+		struct h2_bar *bar = to_h2_bar(vdev);
+		u64 start = (u64)vma->vm_pgoff << PAGE_SHIFT;
+		u64 length = vma->vm_end - vma->vm_start;
+		unsigned int i;
+
+		for (i = 0; i < H2_WINDOWS; i++) {
+			struct h2_window *window;
+
+			mutex_lock(&bar->control_lock);
+			window = rcu_access_pointer(bar->windows[i]);
+			if (window && window->offset == start && window->size == length &&
+			    (vma->vm_flags & VM_SHARED)) {
+				vm_flags_set(vma, VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP);
+				vma->vm_ops = &h2_window_vm_ops;
+				vma->vm_private_data = bar;
+				mutex_unlock(&bar->control_lock);
+				return 0;
+			}
+			mutex_unlock(&bar->control_lock);
+		}
+	}
 	if ((doorbell ? !mapped_doorbell :
 	     vma->vm_pgoff != (H2_BAR_OFFSET >> PAGE_SHIFT)) ||
 	    vma->vm_end - vma->vm_start != PAGE_SIZE ||
@@ -461,7 +812,11 @@ static int h2_register_start(struct h2_bar *bar, void __user *user)
 
 	if (copy_from_user(&config, user, sizeof(config)))
 		return -EFAULT;
-	if (config.bytes != register_bytes || config.count > H2_WRITEBACK_RULES)
+	if (config.bytes != register_bytes || config.count > H2_WRITEBACK_RULES ||
+	    (config.pramin_register && (!IS_ALIGNED(config.pramin_register, sizeof(u32)) ||
+	     config.pramin_register >= register_bytes)) ||
+	    (config.invalidate_register && (!IS_ALIGNED(config.invalidate_register, sizeof(u32)) ||
+	     config.invalidate_register >= register_bytes)))
 		return -EINVAL;
 	for (i = 0; i < config.count; i++)
 		if (!IS_ALIGNED(config.rules[i].offset, sizeof(u32)) ||
@@ -478,6 +833,10 @@ static int h2_register_start(struct h2_bar *bar, void __user *user)
 		kfifo_reset(&bar->register_writes);
 		memset(bar->writebacks, 0, sizeof(bar->writebacks));
 		bar->writeback_count = config.count;
+		bar->pramin_register = config.pramin_register;
+		bar->invalidate_register = config.invalidate_register;
+		bar->register_issued = 0;
+		atomic64_set(&bar->register_applied, 0);
 		for (i = 0; i < config.count; i++)
 			bar->writebacks[i].rule = config.rules[i];
 		bar->register_failed = false;
@@ -494,7 +853,127 @@ static void h2_register_stop(struct h2_bar *bar)
 	spin_lock(&bar->register_lock);
 	bar->register_ready = false;
 	spin_unlock(&bar->register_lock);
-	wake_up_interruptible(&bar->register_wait);
+	wake_up(&bar->register_wait);
+}
+
+static int h2_bind_window(struct h2_bar *bar, void __user *user)
+{
+	struct h2_window_binding binding;
+	struct h2_window *window;
+	struct vm_area_struct *vma;
+	u64 offset;
+	int ret = -EINVAL;
+
+	if (copy_from_user(&binding, user, sizeof(binding)))
+		return -EFAULT;
+	if (!register_bytes || !current->mm || binding.index >= H2_WINDOWS ||
+	    !IS_ALIGNED(binding.address, PAGE_SIZE) || binding.size < PAGE_SIZE ||
+	    binding.size > SZ_128M || binding.address > TASK_SIZE - binding.size ||
+	    !is_power_of_2(binding.size))
+		return -EINVAL;
+	if (binding.index == 0) {
+		if (!IS_ALIGNED(binding.bar_offset, PAGE_SIZE) ||
+		    binding.bar_offset >= register_bytes ||
+		    binding.size > register_bytes - binding.bar_offset)
+			return -EINVAL;
+		offset = H2_REGISTER_OFFSET + binding.bar_offset;
+	} else {
+		if (binding.bar_offset)
+			return -EINVAL;
+		offset = binding.index == 1 ? H2_BAR1_OFFSET : H2_BAR3_OFFSET;
+	}
+
+	window = kzalloc(sizeof(*window), GFP_KERNEL);
+	if (!window)
+		return -ENOMEM;
+	kref_init(&window->refs);
+	spin_lock_init(&window->lock);
+	window->bar = bar;
+	window->address = binding.address;
+	window->offset = offset;
+	window->size = binding.size;
+
+	mutex_lock(&bar->control_lock);
+	if (bar->removed || bar->windows_sealed || rcu_access_pointer(bar->windows[binding.index]))
+		goto failed;
+	mmap_read_lock(current->mm);
+	vma = vma_lookup(current->mm, binding.address);
+	if (!vma || (!(vma->vm_flags & VM_PFNMAP) && !shmem_file(vma->vm_file)) ||
+	    ((vma->vm_flags & VM_PFNMAP) && !h2_nvidia_mapping(vma->vm_file))) {
+		mmap_read_unlock(current->mm);
+		goto failed;
+	}
+	mmap_read_unlock(current->mm);
+	ret = mmu_interval_notifier_insert(&window->interval, current->mm,
+					   binding.address, binding.size, &h2_window_ops);
+	if (ret)
+		goto failed;
+	rcu_assign_pointer(bar->windows[binding.index], window);
+	mutex_unlock(&bar->control_lock);
+	return 0;
+failed:
+	mutex_unlock(&bar->control_lock);
+	kfree(window);
+	return ret;
+}
+
+static int h2_set_pci_identity(struct h2_bar *bar, void __user *user)
+{
+	struct h2_pci_identity id;
+	unsigned int flags = PCI_BASE_ADDRESS_MEM_TYPE_64 | PCI_BASE_ADDRESS_MEM_PREFETCH;
+	int ret = -EBUSY;
+
+	if (copy_from_user(&id, user, sizeof(id)))
+		return -EFAULT;
+	if (!register_bytes || id.vendor != PCI_VENDOR_ID_NVIDIA || !id.device)
+		return -EINVAL;
+
+	mutex_lock(&bar->control_lock);
+	if (bar->windows_sealed || bar->removed ||
+	    !rcu_access_pointer(bar->windows[0]) ||
+	    !rcu_access_pointer(bar->windows[1]) ||
+	    !rcu_access_pointer(bar->windows[2]) ||
+	    !rcu_access_pointer(bar->timer_view))
+		goto out;
+	mutex_lock(&bar->config_lock);
+	put_unaligned_le16(id.vendor, bar->config + PCI_VENDOR_ID);
+	put_unaligned_le16(id.device, bar->config + PCI_DEVICE_ID);
+	put_unaligned_le16(id.subsystem_vendor, bar->config + PCI_SUBSYSTEM_VENDOR_ID);
+	put_unaligned_le16(id.subsystem, bar->config + PCI_SUBSYSTEM_ID);
+	put_unaligned_le32(id.class_revision, bar->config + PCI_CLASS_REVISION);
+	put_unaligned_le32(flags, bar->config + PCI_BASE_ADDRESS_1);
+	put_unaligned_le32(flags, bar->config + PCI_BASE_ADDRESS_3);
+	bar->config[H2_MSIX_CAP + PCI_CAP_LIST_NEXT] = H2_EXP_CAP;
+	bar->config[H2_EXP_CAP + PCI_CAP_LIST_ID] = PCI_CAP_ID_EXP;
+	put_unaligned_le16(2, bar->config + H2_EXP_CAP + PCI_EXP_FLAGS);
+	put_unaligned_le32(id.link_cap, bar->config + H2_EXP_CAP + PCI_EXP_LNKCAP);
+	put_unaligned_le16(id.link_cap, bar->config + H2_EXP_CAP + PCI_EXP_LNKSTA);
+	mutex_unlock(&bar->config_lock);
+	ret = 0;
+out:
+	mutex_unlock(&bar->control_lock);
+	return ret;
+}
+
+static int h2_register_applied(struct h2_bar *bar, void __user *user)
+{
+	u64 ticket;
+	int ret = -EINVAL;
+
+	if (get_user(ticket, (__u64 __user *)user))
+		return -EFAULT;
+	spin_lock(&bar->register_lock);
+	if (!bar->register_ready || bar->register_failed)
+		ret = -ENODEV;
+	else if (ticket && ticket <= bar->register_issued &&
+		 ticket == atomic64_read(&bar->register_applied) + 1) {
+		atomic64_set(&bar->register_applied, ticket);
+		ret = 0;
+	}
+	spin_unlock(&bar->register_lock);
+	if (!ret)
+		wake_up(&bar->register_wait);
+	return ret;
 }
 
 static long h2_control_ioctl(struct file *file, unsigned int cmd,
@@ -505,8 +984,16 @@ static long h2_control_ioctl(struct file *file, unsigned int cmd,
 	u64 iova;
 	int ret;
 
+	if (cmd == H2_BIND_WINDOW)
+		return h2_bind_window(bar, (void __user *)arg);
+	if (cmd == H2_BIND_TIMER)
+		return h2_bind_timer(bar, (void __user *)arg);
+	if (cmd == H2_PCI_IDENTITY)
+		return h2_set_pci_identity(bar, (void __user *)arg);
 	if (cmd == H2_REGISTER_READY)
 		return h2_register_start(bar, (void __user *)arg);
+	if (cmd == H2_REGISTER_APPLIED)
+		return h2_register_applied(bar, (void __user *)arg);
 	if (cmd == H2_BIND_IRQ)
 		return h2_bind_irq(bar, (void __user *)arg);
 	if (cmd != H2_PIN_DMA_PAGE && cmd != H2_MAP_GPU_PAGE)
@@ -681,6 +1168,7 @@ static ssize_t h2_register_write(struct h2_bar *bar, const char __user *buf,
 	struct h2_register_write write = {};
 	struct h2_writeback *writeback;
 	__le64 value = 0;
+	long completed;
 	int ret;
 
 	write.offset = *pos - H2_REGISTER_OFFSET;
@@ -694,10 +1182,15 @@ static ssize_t h2_register_write(struct h2_bar *bar, const char __user *buf,
 	spin_lock(&bar->register_lock);
 	if (!bar->register_ready)
 		ret = -ENODEV;
-	else if (bar->register_failed || !kfifo_put(&bar->register_writes, write)) {
+	else if (bar->register_failed || kfifo_is_full(&bar->register_writes)) {
 		bar->register_failed = true;
 		ret = -EOVERFLOW;
 	} else {
+		if (count == sizeof(u32) &&
+		    ((bar->pramin_register && write.offset == bar->pramin_register) ||
+		     (bar->invalidate_register && write.offset == bar->invalidate_register)))
+			write.ticket = ++bar->register_issued;
+		kfifo_put(&bar->register_writes, write);
 		writeback = count == sizeof(u32) ? h2_writeback_for(bar, write.offset) : NULL;
 		if (writeback) {
 			writeback->value = ((u32)write.value & writeback->rule.preserve) |
@@ -709,8 +1202,27 @@ static ssize_t h2_register_write(struct h2_bar *bar, const char __user *buf,
 		ret = count;
 	}
 	spin_unlock(&bar->register_lock);
-	wake_up_interruptible(&bar->register_wait);
-	return ret;
+	wake_up(&bar->register_wait);
+	if (!write.ticket)
+		return ret;
+
+	/*
+	 * The next PRAMIN access must see its new source. An invalidate poll
+	 * must see the new request armed before it can assume completion.
+	 */
+	completed = wait_event_killable_timeout(bar->register_wait,
+		atomic64_read(&bar->register_applied) >= write.ticket ||
+		!READ_ONCE(bar->register_ready) || READ_ONCE(bar->register_failed),
+		msecs_to_jiffies(H2_PRAMIN_TIMEOUT_MS));
+	if (completed > 0 && atomic64_read(&bar->register_applied) >= write.ticket)
+		return ret;
+	if (completed < 0)
+		return completed;
+	spin_lock(&bar->register_lock);
+	bar->register_failed = true;
+	spin_unlock(&bar->register_lock);
+	wake_up(&bar->register_wait);
+	return completed ? -EIO : -ETIMEDOUT;
 }
 
 static ssize_t h2_read(struct vfio_device *vdev, char __user *buf,
@@ -729,7 +1241,9 @@ static ssize_t h2_read(struct vfio_device *vdev, char __user *buf,
 			return -EINVAL;
 		if (!READ_ONCE(bar->register_ready) || READ_ONCE(bar->register_failed))
 			return -ENODEV;
-		if (count == sizeof(u32)) {
+		if (count == sizeof(u32) && h2_read_timer(bar, offset, &posted)) {
+			use_posted = true;
+		} else if (count == sizeof(u32)) {
 			spin_lock(&bar->register_lock);
 			writeback = h2_writeback_for(bar, offset);
 			if (writeback && writeback->written) {
@@ -790,7 +1304,7 @@ static ssize_t h2_write(struct vfio_device *vdev, const char __user *buf,
 	u8 data[PCI_CFG_SPACE_SIZE];
 	size_t offset;
 	size_t i;
-	u32 addr;
+	u32 addr, flags1, flags3;
 
 	if (h2_register_access(*pos))
 		return h2_register_write(bar, buf, count, pos);
@@ -819,21 +1333,37 @@ static ssize_t h2_write(struct vfio_device *vdev, const char __user *buf,
 		return -EFAULT;
 
 	mutex_lock(&bar->config_lock);
+	flags1 = bar->config[PCI_BASE_ADDRESS_1] & ~PCI_BASE_ADDRESS_MEM_MASK;
+	flags3 = bar->config[PCI_BASE_ADDRESS_3] & ~PCI_BASE_ADDRESS_MEM_MASK;
 	for (i = 0; i < count; i++) {
 		offset = *pos + i;
 		if ((offset >= PCI_COMMAND && offset < PCI_COMMAND + 2) ||
-		    (offset >= PCI_BASE_ADDRESS_0 && offset < PCI_BASE_ADDRESS_1 + 4) ||
+		    (offset >= PCI_BASE_ADDRESS_0 && offset < PCI_BASE_ADDRESS_4 + 4) ||
 		    (offset >= PCI_BASE_ADDRESS_5 && offset < PCI_BASE_ADDRESS_5 + 4))
 			bar->config[offset] = data[i];
 	}
 	put_unaligned_le16(get_unaligned_le16(bar->config + PCI_COMMAND) &
-			   (PCI_COMMAND_MEMORY | PCI_COMMAND_INTX_DISABLE),
+			   (PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER | PCI_COMMAND_INTX_DISABLE),
 			   bar->config + PCI_COMMAND);
 	addr = get_unaligned_le32(bar->config + PCI_BASE_ADDRESS_0);
 	put_unaligned_le32(addr & ~(register_bytes ? register_bytes - 1 : PAGE_SIZE - 1),
 			   bar->config + PCI_BASE_ADDRESS_0);
 	addr = get_unaligned_le32(bar->config + PCI_BASE_ADDRESS_1);
-	put_unaligned_le32(addr & PAGE_MASK, bar->config + PCI_BASE_ADDRESS_1);
+	if (rcu_access_pointer(bar->windows[1]))
+		addr &= ~(rcu_access_pointer(bar->windows[1])->size - 1);
+	else
+		addr &= PAGE_MASK;
+	put_unaligned_le32(addr | flags1, bar->config + PCI_BASE_ADDRESS_1);
+	if (!(flags1 & PCI_BASE_ADDRESS_MEM_TYPE_64))
+		put_unaligned_le32(0, bar->config + PCI_BASE_ADDRESS_2);
+	addr = get_unaligned_le32(bar->config + PCI_BASE_ADDRESS_3);
+	if (rcu_access_pointer(bar->windows[2]))
+		addr &= ~(rcu_access_pointer(bar->windows[2])->size - 1);
+	else
+		addr = 0;
+	put_unaligned_le32(addr | flags3, bar->config + PCI_BASE_ADDRESS_3);
+	if (!(flags3 & PCI_BASE_ADDRESS_MEM_TYPE_64))
+		put_unaligned_le32(0, bar->config + PCI_BASE_ADDRESS_4);
 	addr = get_unaligned_le32(bar->config + PCI_BASE_ADDRESS_5);
 	put_unaligned_le32(addr & ~(H2_MSIX_SIZE - 1), bar->config + PCI_BASE_ADDRESS_5);
 	mutex_unlock(&bar->config_lock);
@@ -962,10 +1492,46 @@ static long h2_ioctl(struct vfio_device *vdev, unsigned int cmd,
 	}
 }
 
+static int h2_sparse_pramin(struct vfio_region_info *info, struct vfio_info_cap *caps,
+			    struct h2_window *window)
+{
+	struct vfio_region_info_cap_sparse_mmap *sparse;
+	size_t size;
+	int ret;
+
+	size = struct_size(sparse, areas, 1);
+	sparse = kzalloc(size, GFP_KERNEL);
+	if (!sparse)
+		return -ENOMEM;
+	sparse->header.id = VFIO_REGION_INFO_CAP_SPARSE_MMAP;
+	sparse->header.version = 1;
+	sparse->nr_areas = 1;
+	sparse->areas[0].offset = window->offset - H2_REGISTER_OFFSET;
+	sparse->areas[0].size = window->size;
+	ret = vfio_info_add_capability(caps, &sparse->header, size);
+	kfree(sparse);
+	if (!ret)
+		info->flags |= VFIO_REGION_INFO_FLAG_MMAP;
+	return ret;
+}
+
+static int h2_vfio_open(struct vfio_device *vdev)
+{
+	struct h2_bar *bar = to_h2_bar(vdev);
+
+	mutex_lock(&bar->control_lock);
+	bar->windows_sealed = true;
+	mutex_unlock(&bar->control_lock);
+	return 0;
+}
+
 static int h2_region_info(struct vfio_device *vdev,
 			  struct vfio_region_info *info,
 			  struct vfio_info_cap *caps)
 {
+	struct h2_bar *bar = to_h2_bar(vdev);
+	struct h2_window *window;
+
 	if (info->index >= VFIO_PCI_NUM_REGIONS)
 		return -EINVAL;
 
@@ -981,10 +1547,27 @@ static int h2_region_info(struct vfio_device *vdev,
 			info->flags |= VFIO_REGION_INFO_FLAG_MMAP;
 		info->size = register_bytes ?: PAGE_SIZE;
 		info->offset = register_bytes ? H2_REGISTER_OFFSET : H2_DOORBELL_OFFSET;
+		window = rcu_access_pointer(bar->windows[0]);
+		if (window)
+			return h2_sparse_pramin(info, caps, window);
 	} else if (info->index == VFIO_PCI_BAR1_REGION_INDEX) {
 		info->flags = VFIO_REGION_INFO_FLAG_READ | VFIO_REGION_INFO_FLAG_MMAP;
 		info->size = PAGE_SIZE;
 		info->offset = H2_BAR_OFFSET;
+		window = rcu_access_pointer(bar->windows[1]);
+		if (window) {
+			info->flags |= VFIO_REGION_INFO_FLAG_WRITE;
+			info->size = window->size;
+			info->offset = window->offset;
+		}
+	} else if (info->index == VFIO_PCI_BAR3_REGION_INDEX) {
+		window = rcu_access_pointer(bar->windows[2]);
+		if (window) {
+			info->flags = VFIO_REGION_INFO_FLAG_READ | VFIO_REGION_INFO_FLAG_WRITE |
+				VFIO_REGION_INFO_FLAG_MMAP;
+			info->size = window->size;
+			info->offset = window->offset;
+		}
 	} else if (info->index == VFIO_PCI_BAR5_REGION_INDEX) {
 		info->flags = VFIO_REGION_INFO_FLAG_READ | VFIO_REGION_INFO_FLAG_WRITE;
 		info->size = H2_MSIX_SIZE;
@@ -1055,6 +1638,7 @@ static void h2_vfio_release(struct vfio_device *vdev)
 static const struct vfio_device_ops h2_vfio_ops = {
 	.init = h2_vfio_init,
 	.release = h2_vfio_release,
+	.open_device = h2_vfio_open,
 	.close_device = h2_vfio_close,
 	.ioctl = h2_ioctl,
 	.read = h2_read,
@@ -1119,9 +1703,11 @@ static void h2_remove(struct mdev_device *mdev)
 	h2_clear_irq_sources(bar);
 	h2_revoke_dma(bar);
 	h2_select_page(bar, 0);
+	h2_clear_timer(bar);
 	bar->removed = true;
 	mutex_unlock(&bar->control_lock);
 	vfio_unregister_group_dev(&bar->vdev);
+	h2_clear_windows(bar);
 	pr_info(H2_NAME ": doorbells=%lld ioeventfd_requests=%lld\n",
 		atomic64_read(&bar->doorbell_writes),
 		atomic64_read(&bar->ioeventfd_requests));

@@ -1,6 +1,11 @@
 # V3 — a vfio-user frontend: can an unpatched VMM host kayfabe?
 
-**STATUS: DESIGN-ONLY, 2026-10-01; option 0 added 2026-10-02 (owner ideas, nothing built).** Owner: *"we should fold it in, even
+**STATUS: RESEARCH, 2026-12-05.** Option 0 has an RTX A2000 prototype tested
+with stock Proxmox QEMU.
+See the [H2 prototype and acceptance procedure](../../tools/host_patches/h2/bar/README.md).
+The remaining options below describe the original design investigation.
+
+Owner: *"we should fold it in, even
 though it costs perf, a vfio-user backend can help. The only problem is we require a lot of small
 bar1/2 maps and vfio-user does that using kvm memslots in shm_map. So I still doubt if unpatched qemu
 is possible."* The reason to want it: an install path. Today kayfabe needs a QEMU built with the
@@ -26,7 +31,7 @@ TRAP those BAR accesses as socket messages — functional, far too slow for BAR1
 ## 2. Options, in the order to try them
 
 0. **A thin kernel mediated-device shim, with kayfabe as an unprivileged daemon** (owner idea,
-   2026-10-02; the leading option in that day's review; design only). The shim registers Linux
+   2026-10-02; the leading option in that day's review). The shim registers Linux
    mediated devices (mdev) and forwards their accesses to the daemon. An unmodified QEMU attaches
    one with stock VFIO. Proxmox's PCI dialog, libvirt and OpenStack Nova already handle mdev types,
    so no kayfabe-specific UI is needed.

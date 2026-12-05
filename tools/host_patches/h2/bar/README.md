@@ -2,10 +2,14 @@
 
 **STATUS: RESEARCH, results recorded below, 2026-12-05.**
 
-This experiment tests one part of the [H2 design](../../../../docs/design/V3_VFIO_USER_FRONTEND.md).
-An unmodified QEMU process maps one PCI memory region on a Linux VFIO mediated
-device. A separate unprivileged process selects the backing page. The guest
-continues to read through the same mapping while the controller changes pages,
+This prototype implements the Linux mediated-device option in the
+[H2 design](../../../../docs/design/V3_VFIO_USER_FRONTEND.md). Stock Proxmox
+QEMU attaches the mediated device through VFIO. An unprivileged Kayfabe
+controller supplies the registers, mapped apertures, and MSI-X eventfds.
+Two Linux guests can share one RTX A2000 on the tested Proxmox stack.
+
+The original page-switch test runs separately from the NVIDIA mode. The guest
+continues to read through one mapping while the controller changes pages,
 exits, and restarts.
 
 The module allocates three pages and exposes a read-only 4 KiB BAR1 on x86.
@@ -64,7 +68,7 @@ The controller starts Kayfabe's existing device core, reserves the 1536 MiB
 trial framebuffer and prints the PCI identity and BAR regions it derives
 from the host. The command exits after reporting the layout. On the A2000
 it reported PCI ID `10de:2531` and BAR apertures of 16, 128 and 32 MiB.
-The mediated device still exposes the synthetic probe layout.
+The register test uses the synthetic PCI identity.
 Run `kf-h2 --bind-irqs 0 595.91.07 <vm-uuid> <control-device-name>` to bind
 the device core's MSI-X eventfds to that mediated device until standard
 input closes.
@@ -102,6 +106,74 @@ and the next 2 GiB at guest address 4 GiB. The controller unregisters
 both ranges during teardown. A separate live test resolved a guest page
 above 4 GiB to the matching file offset and verified a 4096-byte A2000
 CUDA round trip through it.
+
+## Verify native windows and the stock NVIDIA driver
+
+Add `--mapped-windows` to the register probe to bind the full aperture
+geometry while retaining the synthetic PCI identity. The guest checks
+the first and last pages of each aperture. It then changes the PRAMIN
+base twice and verifies the two independent values through one mapping.
+It also reads the live A2000 timer through both of its BAR0 aliases.
+The module resolves faults against the controller's existing maps and
+revokes guest aliases when those maps change.
+
+Run `exercise.py --vmid 9909 --register-probe /path/to/kf-h2
+--shared-file-ram --nvidia-boot --workloads` for the NVIDIA PCI identity.
+The runner requires `nvidia-smi -L` to identify the A2000 before it runs
+the CUDA, DMA, and native-reference video checks. The PCIe root port
+and PCIe capability offset make the link capability visible through
+the NVIDIA PCI configuration mirror in QEMU.
+
+H2 traps BAR0 register reads and writes. PRAMIN remains a sparse mapping
+inside BAR0. The two full apertures remain mapped. The VFIO write handler
+waits for Kayfabe to apply PRAMIN base writes and arm MMU invalidations.
+This preserves ordering with the mapped window and the invalidate poll.
+The rest of the writes use the existing queue. These two waits can block
+the issuing vCPU for up to 500 ms. They are a lab exception to Kayfabe's
+vCPU rule and need design review before upstream integration.
+
+## Verify concurrent NVIDIA guests and mapping isolation
+
+The pve01 runners use stopped, tagged VMs 9908 and 9909 with 4096 MiB of RAM,
+Q35, and the QEMU guest agent. They require the stock NVIDIA 595.91.07 open
+kernel driver on both host and guests and the matching guest CUDA, NVENC,
+NVDEC, and NVML libraries. Use the NVIDIA Debian 13 driver repository for
+that version. The guest also needs Python 3, `pciutils`, and FFmpeg with
+`hevc_nvenc` and CUDA hardware decoding. Use matching FFmpeg builds for the
+native reference and guest checks.
+
+Copy the two source files in [the benchmark probes](../../../../scripts/bench/probes/)
+to `/home/gputrial/trial` in each guest. Build them there with a C compiler.
+
+```sh
+cc -O2 -o matmul matmul_test.c -ldl -lm
+cc -O2 -o big_memcpy big_memcpy_test.c -ldl -lm
+```
+
+On the host, run `cargo build -p kf-qemu --bin kf-h2` from the
+repository root. Install the executable at an absolute path accessible to
+`pve-nvgpu-trial`. The account needs access to the NVIDIA character devices
+without supplementary groups. Then install the DKMS module as described below.
+Run both checks as root from this directory.
+
+```sh
+python3 nvidia_pair.py --dkms /path/to/kf-h2
+python3 nvidia_pair.py --dkms --isolation /path/to/kf-h2
+```
+
+The first run requires distinct GPU UUIDs and checks overlap between the guest
+workloads. Use synchronized guest clocks for the overlap check. Both guests
+run a 1024-by-1024 FP32 matmul probe, a byte-exact 64 MiB DMA round trip, and a
+250-frame HEVC encode and decode. The video stream and the software and
+hardware frame hashes must match the native A2000 reference. The runner removes
+and recreates the second device during a checked CUDA loop in the first guest.
+It verifies that the first guest made progress during that interval and that
+the restarted guest passes the complete workload again.
+
+The isolation run uses the synthetic PCI identity with the live Kayfabe
+windows. Both guests write different markers at the same guest-visible
+PRAMIN, BAR1, and BAR2 addresses. Each guest must read its own values after
+both writes. The surviving guest repeats the read after peer teardown.
 
 ## Install on a Proxmox test host
 
@@ -173,6 +245,23 @@ question in `docs/design/V3_VFIO_USER_FRONTEND.md` §2 option 0.
 The DKMS build on the same kernel reproduced the BAR transitions, DMA
 round trip, anonymous RAM refusal, NVIDIA page alias and revocation, and
 trapped doorbells. DKMS signed the module with the host's existing key
-and `modprobe` loaded it. NVIDIA device emulation, interrupts raised by a
-Kayfabe workload, concurrent guest GPU work, and booting with Secure Boot
-enforcement remain untested.
+and `modprobe` loaded it.
+
+The subsequent A2000 acceptance run used Proxmox QEMU package `11.1.3-4`,
+kernel `7.0.14-31-pve`, and stock NVIDIA `595.91.07` on host and guests.
+The guest driver enumerated the A2000 and passed the CUDA, exact DMA,
+and native-reference HEVC checks. Both guests then passed the workloads
+concurrently from a fresh DKMS install, with 12.15 seconds of workload
+overlap. The surviving guest passed 15 CUDA and DMA iterations during
+the 27.3-second peer restart. The second guest then passed all workloads again.
+The independent PRAMIN, BAR1, and BAR2 markers also passed after peer teardown.
+Secure Boot enforcement and production performance remain untested.
+
+The first driver boot failed the BAR0 window test. An asynchronous PRAMIN
+base write let the guest read the old window. Acknowledging that write
+advanced boot to the copy-engine test. Acknowledging MMU invalidate writes
+made the new request visible before guest polling. After those ordering
+changes, `nvidia-smi -L` listed the A2000 but `cuInit` still returned `3`.
+The driver read the link capability at offset `0x84` in QEMU's NVIDIA PCI
+configuration mirror. Placing the PCI Express capability at `0x78` provided
+the expected link capability and let CUDA initialize.

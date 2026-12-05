@@ -304,9 +304,64 @@ with open(sys.argv[1], "r+b", buffering=0) as control:
     print("PASS: stock QEMU routed both controller eventfds to guest MSI-X", flush=True)
 
 
+def boot_nvidia(vmid):
+    probe = """
+import subprocess
+
+def fail(code):
+    log = subprocess.run(["dmesg"], capture_output=True, text=True, check=True)
+    for line in log.stdout.splitlines():
+        if any(term in line.lower() for term in ("nvidia", "nvrm", "rm_init", "pci 0000:00:01")):
+            print(line)
+    raise SystemExit(code)
+
+for command in (
+    ["lspci", "-nnkvv", "-d", "10de:"],
+    ["/usr/sbin/modinfo", "-F", "version", "nvidia"],
+    ["timeout", "-k", "3", "20", "/usr/sbin/modprobe", "-a", "nvidia", "nvidia_uvm"],
+    ["nvidia-modprobe", "-c", "255", "-c", "0"],
+    ["nvidia-modprobe", "-u"],
+):
+    result = subprocess.run(command)
+    if result.returncode:
+        fail(result.returncode)
+result = subprocess.run(["timeout", "-k", "3", "18", "nvidia-smi", "-L"],
+                        capture_output=True, text=True)
+print(result.stdout, end="")
+print(result.stderr, end="")
+if result.returncode or "NVIDIA RTX A2000" not in result.stdout:
+    fail(result.returncode or 1)
+print("PASS: stock NVIDIA guest driver initialized the H2 A2000")
+"""
+    result = guest(vmid, "/usr/bin/python3", "-u", "-", script=probe)
+    print(result["out-data"], end="", flush=True)
+    device, = [line for line in result["out-data"].splitlines() if line.startswith("GPU ")]
+    return device.partition("UUID: ")[2].removesuffix(")")
+
+
+def run_workloads(vmid):
+    script = (ROOT / "workload_probe.py").read_text()
+    process = guest(vmid, "/usr/bin/python3", "-u", "-", script=script, async_=True)
+    status = {}
+
+    def exited():
+        status.update(json.loads(run("qm", "guest", "exec-status", vmid, str(process["pid"]))))
+        return status.get("exited", False)
+
+    wait_for(exited, f"GPU workloads in VM {vmid}", timeout=330)
+    output = status.get("out-data", "")
+    print(f"VM {vmid} workloads:\n{output}", end="", flush=True)
+    if status.get("exitcode") != 0:
+        raise RuntimeError(f"GPU workload VM {vmid} failed: {status}")
+    prefix = "Workload interval (UTC ns): "
+    interval, = [line.removeprefix(prefix) for line in output.splitlines() if line.startswith(prefix)]
+    start, end = map(int, interval.split())
+    return start, end
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--vmid", required=True, choices=("9908",))
+    parser.add_argument("--vmid", required=True, choices=("9908", "9909"))
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--dma", action="store_true")
     mode.add_argument("--irq", action="store_true")
@@ -314,6 +369,9 @@ def main():
     mode.add_argument("--doorbell", action="store_true")
     mode.add_argument("--mapped-doorbell", action="store_true")
     mode.add_argument("--gpu-bar-probe", type=Path)
+    parser.add_argument("--mapped-windows", action="store_true")
+    parser.add_argument("--nvidia-boot", action="store_true")
+    parser.add_argument("--workloads", action="store_true")
     ram = parser.add_mutually_exclusive_group()
     ram.add_argument("--shared-ram", action="store_true")
     ram.add_argument("--shared-file-ram", action="store_true")
@@ -326,6 +384,12 @@ def main():
         parser.error("--gpu-bar-probe requires an absolute executable path")
     if args.register_probe is not None and not args.register_probe.is_absolute():
         parser.error("--register-probe requires an absolute executable path")
+    if args.workloads and not args.nvidia_boot:
+        parser.error("--workloads requires --nvidia-boot")
+    if args.nvidia_boot and (not args.register_probe or not args.shared_file_ram):
+        parser.error("--nvidia-boot requires --register-probe and --shared-file-ram")
+    if args.mapped_windows and not args.register_probe:
+        parser.error("--mapped-windows requires --register-probe")
     if args.shared_file_ram and not args.register_probe:
         parser.error("--shared-file-ram requires --register-probe")
     vmid = args.vmid
@@ -334,12 +398,12 @@ def main():
 
     config = run("qm", "config", vmid).splitlines()
     if (
-        "name: gpu-trial-9908" not in config
+        f"name: gpu-trial-{vmid}" not in config
         or "tags: agents" not in config
         or any(line.startswith(("args:", "hostpci")) for line in config)
         or run("qm", "status", vmid).strip() != "status: stopped"
     ):
-        parser.error("Expected the stopped, unmodified GPU test guest 9908")
+        parser.error(f"Expected the stopped, unmodified GPU test guest {vmid}")
     if Path("/sys/module", MODULE).exists():
         parser.error("An H2 prototype instance is already present")
 
@@ -349,6 +413,8 @@ def main():
     device = Path("/sys/bus/mdev/devices", device_name)
     types = Path("/sys/devices", MODULE, "mdev_supported_types")
     qemu_arg = f"-device vfio-pci,sysfsdev={device},id=h2bar"
+    if args.nvidia_boot:
+        qemu_arg = "-device pcie-root-port,id=h2root,chassis=12 " + qemu_arg + ",bus=h2root"
     if args.shared_ram:
         memory, = [line.removeprefix("memory: ") for line in config if line.startswith("memory: ")]
         qemu_arg += (
@@ -400,8 +466,13 @@ def main():
         if args.register_probe:
             identity, = [line for line in config if line.startswith("smbios1: uuid=")]
             vm_uuid = identity.removeprefix("smbios1: uuid=").split(",")[0]
+            serve_mode = "--serve-registers"
+            if args.nvidia_boot:
+                serve_mode = "--serve-nvidia"
+            elif args.mapped_windows:
+                serve_mode = "--serve-windows"
             registers = subprocess.Popen(
-                [str(args.register_probe), "--serve-registers", "0", "595.91.07",
+                [str(args.register_probe), serve_mode, "0", "595.91.07",
                  vm_uuid, control.name, *ram_args],
                 user=user.pw_uid, group=user.pw_gid, extra_groups=[],
                 stdout=subprocess.PIPE, text=True,
@@ -418,10 +489,18 @@ def main():
         print(f"VM {vmid} packaged QEMU {qemu}", flush=True)
         wait_for(lambda: run("qm", "guest", "cmd", vmid, "ping", timeout=8) == "",
                  "guest agent", timeout=60)
-        if args.register_probe:
+        if args.nvidia_boot:
+            boot_nvidia(vmid)
+            if args.workloads:
+                run_workloads(vmid)
+        elif args.register_probe:
             probe = (ROOT / "register_probe.py").read_text()
             result = guest(vmid, "/usr/bin/python3", "-", script=probe)
             print(result["out-data"], end="", flush=True)
+            if args.mapped_windows:
+                probe = (ROOT / "window_probe.py").read_text()
+                result = guest(vmid, "/usr/bin/python3", "-", script=probe)
+                print(result["out-data"], end="", flush=True)
         elif args.irq:
             exercise_irq(vmid, user, control)
         elif args.dma:
