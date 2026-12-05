@@ -69,6 +69,14 @@ Run `kf-h2 --bind-irqs 0 595.91.07 <vm-uuid> <control-device-name>` to bind
 the device core's MSI-X eventfds to that mediated device until standard
 input closes.
 
+The in-process QEMU frontend uses ROM-device regions to serve BAR0 reads
+from mapped memory and dispatch writes to Kayfabe. Stock QEMU VFIO uses
+RAM-device regions for VFIO mmaps. Its emulated writes to those regions
+store directly into the mapping. The read-only BAR0 experiment below
+registered a writable KVM slot over a read-only host mapping and failed
+during guest execution. The mediated frontend needs a way to serve BAR0
+reads and deliver BAR0 writes without relying on QEMU's ROM-device API.
+
 ## Install on a Proxmox test host
 
 With DKMS and the running kernel's headers installed, run these commands as
