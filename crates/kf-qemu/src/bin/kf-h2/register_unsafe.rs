@@ -57,7 +57,7 @@ pub(super) fn serve(
         .map(|(path, low)| GuestRam::open(&device, path, low))
         .transpose()?;
 
-    let mut setup = [0; 52];
+    let mut setup = [0; 64];
     setup[..4].copy_from_slice(&u32::try_from(bytes)?.to_ne_bytes());
     if windows.is_some() {
         setup[8..12].copy_from_slice(&u32::try_from(device.mem.pramin_reg.offset)?.to_ne_bytes());
@@ -65,7 +65,7 @@ pub(super) fn serve(
             .copy_from_slice(&u32::try_from(device.mem.port.regs().trigger)?.to_ne_bytes());
     }
     let rules = device.h2_firmware_writebacks();
-    let (slots, _) = setup[16..].as_chunks_mut::<12>();
+    let (slots, _) = setup[16..52].as_chunks_mut::<12>();
     if rules.len() > slots.len() {
         return Err("Too many H2 firmware writeback rules".into());
     }
@@ -76,6 +76,11 @@ pub(super) fn serve(
         slot[8..].copy_from_slice(&fixed.to_ne_bytes());
     }
     setup[4..8].copy_from_slice(&count.to_ne_bytes());
+    if let Some((offset, start, halted)) = device.h2_falcon_completion() {
+        setup[52..56].copy_from_slice(&offset.to_ne_bytes());
+        setup[56..60].copy_from_slice(&start.to_ne_bytes());
+        setup[60..64].copy_from_slice(&halted.to_ne_bytes());
+    }
     kf_qemu::failclosed::install();
     let stopping = AtomicBool::new(false);
     std::thread::scope(|scope| {

@@ -62,12 +62,19 @@ struct h2_writeback_rule {
 	__u32 fixed;
 };
 
+struct h2_falcon_control {
+	__u32 offset;
+	__u32 start;
+	__u32 halted;
+};
+
 struct h2_register_config {
 	__u32 bytes;
 	__u32 count;
 	__u32 pramin_register;
 	__u32 invalidate_register;
 	struct h2_writeback_rule rules[H2_WRITEBACK_RULES];
+	struct h2_falcon_control falcon;
 };
 
 struct h2_writeback {
@@ -149,6 +156,8 @@ struct h2_bar {
 	unsigned int writeback_count;
 	u32 pramin_register;
 	u32 invalidate_register;
+	struct h2_falcon_control falcon;
+	u64 falcon_ticket;
 	u64 register_issued;
 	atomic64_t register_applied;
 	bool register_started;
@@ -817,7 +826,11 @@ static int h2_register_start(struct h2_bar *bar, void __user *user)
 	    (config.pramin_register && (!IS_ALIGNED(config.pramin_register, sizeof(u32)) ||
 	     config.pramin_register >= register_bytes)) ||
 	    (config.invalidate_register && (!IS_ALIGNED(config.invalidate_register, sizeof(u32)) ||
-	     config.invalidate_register >= register_bytes)))
+	     config.invalidate_register >= register_bytes)) ||
+	    (config.falcon.offset && (!IS_ALIGNED(config.falcon.offset, sizeof(u32)) ||
+	     config.falcon.offset >= register_bytes ||
+	     !is_power_of_2(config.falcon.start) || !is_power_of_2(config.falcon.halted) ||
+	     config.falcon.start == config.falcon.halted)))
 		return -EINVAL;
 	for (i = 0; i < config.count; i++)
 		if (!IS_ALIGNED(config.rules[i].offset, sizeof(u32)) ||
@@ -836,6 +849,8 @@ static int h2_register_start(struct h2_bar *bar, void __user *user)
 		bar->writeback_count = config.count;
 		bar->pramin_register = config.pramin_register;
 		bar->invalidate_register = config.invalidate_register;
+		bar->falcon = config.falcon;
+		bar->falcon_ticket = 0;
 		bar->register_issued = 0;
 		atomic64_set(&bar->register_applied, 0);
 		for (i = 0; i < config.count; i++)
@@ -1172,6 +1187,7 @@ static ssize_t h2_register_write(struct h2_bar *bar, const char __user *buf,
 	struct h2_writeback *writeback;
 	__le64 value = 0;
 	long completed;
+	bool wait_for_apply = false;
 	int ret;
 
 	write.offset = *pos - H2_REGISTER_OFFSET;
@@ -1189,10 +1205,16 @@ static ssize_t h2_register_write(struct h2_bar *bar, const char __user *buf,
 		bar->register_failed = true;
 		ret = -EOVERFLOW;
 	} else {
-		if (count == sizeof(u32) &&
-		    ((bar->pramin_register && write.offset == bar->pramin_register) ||
-		     (bar->invalidate_register && write.offset == bar->invalidate_register)))
+		wait_for_apply = count == sizeof(u32) &&
+			((bar->pramin_register && write.offset == bar->pramin_register) ||
+			 (bar->invalidate_register && write.offset == bar->invalidate_register));
+		if (count == sizeof(u32) && bar->falcon.offset &&
+		    write.offset == bar->falcon.offset && (write.value & bar->falcon.start)) {
 			write.ticket = ++bar->register_issued;
+			bar->falcon_ticket = write.ticket;
+		} else if (wait_for_apply) {
+			write.ticket = ++bar->register_issued;
+		}
 		kfifo_put(&bar->register_writes, write);
 		writeback = count == sizeof(u32) ? h2_writeback_for(bar, write.offset) : NULL;
 		if (writeback) {
@@ -1206,7 +1228,7 @@ static ssize_t h2_register_write(struct h2_bar *bar, const char __user *buf,
 	}
 	spin_unlock(&bar->register_lock);
 	wake_up(&bar->register_wait);
-	if (!write.ticket)
+	if (!wait_for_apply)
 		return ret;
 
 	/*
@@ -1249,7 +1271,17 @@ static ssize_t h2_read(struct vfio_device *vdev, char __user *buf,
 		} else if (count == sizeof(u32)) {
 			spin_lock(&bar->register_lock);
 			writeback = h2_writeback_for(bar, offset);
-			if (writeback && writeback->written) {
+			/*
+			 * The old halt must not complete a newly queued start. After
+			 * dispatch, Kayfabe owns the shadow and publishes WPR2 first.
+			 */
+			if (bar->falcon.offset == offset &&
+			    bar->falcon_ticket > atomic64_read(&bar->register_applied)) {
+				__le32 *shadow = bar->register_shadow + offset;
+
+				posted = READ_ONCE(*shadow) & cpu_to_le32(~bar->falcon.halted);
+				use_posted = true;
+			} else if (writeback && writeback->written) {
 				posted = cpu_to_le32(writeback->value);
 				use_posted = true;
 			}

@@ -1640,6 +1640,29 @@ impl Device {
         .collect()
     }
 
+    /// Return the Ampere GSP Falcon control offset and its start and halt bits for H2.
+    #[must_use]
+    pub fn h2_falcon_completion(&self) -> Option<(u32, u32, u32)> {
+        use kf_arch::gsp::{GspObservation, GspReg};
+        if self.family != kf_chip::Family::Ampere {
+            return None;
+        }
+        let (0, offset) = self.store_model.at(GspReg::GspFalconCpuctl)? else {
+            return None;
+        };
+        let start = (0..32)
+            .map(|bit| 1u32 << bit)
+            .find(|mask| self.store_model.is_startcpu(u64::from(*mask)))?;
+        let halted = self
+            .store_model
+            .encode(GspReg::GspFalconCpuctl, &GspObservation::default())?;
+        Some((
+            u32::try_from(offset).ok()?,
+            start,
+            u32::try_from(halted).ok()?,
+        ))
+    }
+
     /// A human name for a BAR0 offset, for the `PROF` census.
     #[must_use]
     pub fn reg_name(&self, off: u64) -> &'static str {
