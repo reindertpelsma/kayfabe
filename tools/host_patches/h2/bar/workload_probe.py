@@ -18,11 +18,11 @@ REFERENCE = {
 
 def run(stage, *command, cwd=None, repeat=False):
     print("Running", *command, flush=True)
-    deadline = time.monotonic_ns() + (7_000_000_000 if repeat else 0)
+    deadline = time.time_ns() + (7_000_000_000 if repeat else 0)
     while True:
-        started = time.monotonic_ns()
+        started = time.time_ns()
         subprocess.run(["timeout", "-k", "5", "60", *command], cwd=cwd, check=True)
-        finished = time.monotonic_ns()
+        finished = time.time_ns()
         print(f"Workload stage: {stage} {started} {finished}", flush=True)
         if finished >= deadline:
             break
@@ -30,7 +30,7 @@ def run(stage, *command, cwd=None, repeat=False):
 
 def wait_for_stage(start, stage):
     if start:
-        time.sleep(max(0, (start + stage * 15_000_000_000 - time.monotonic_ns()) / 1e9))
+        time.sleep(max(0, (start + stage * 15_000_000_000 - time.time_ns()) / 1e9))
 
 
 def main(seed, start, native):

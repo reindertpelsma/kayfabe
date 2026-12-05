@@ -183,13 +183,29 @@ while time.monotonic() < end:
 
 
 def clock_offset(vmid):
-    samples = []
-    for _ in range(3):
-        before = time.monotonic_ns()
-        result = guest(vmid, "/usr/bin/python3", "-c", "import time; print(time.monotonic_ns())")
-        after = time.monotonic_ns()
-        ticks = int(result["out-data"])
-        samples.append((before - ticks, after - ticks))
+    path = f"/run/qemu-server/{vmid}.qga"
+    with socket.socket(socket.AF_UNIX) as agent:
+        agent.settimeout(4)
+        agent.connect(path)
+        with agent.makefile("rb") as replies:
+            # Establish the stream before measuring to exclude reconnect and CLI overhead.
+            token = time.monotonic_ns()
+            sync = {"execute": "guest-sync-delimited", "arguments": {"id": token}}
+            agent.sendall(b"\xff" + json.dumps(sync).encode() + b"\n")
+            while True:
+                reply = replies.readline()
+                if not reply:
+                    raise RuntimeError(f"VM {vmid} guest agent disconnected during clock calibration")
+                if b"\xff" in reply and json.loads(reply.rsplit(b"\xff", 1)[1]).get("return") == token:
+                    break
+            samples = []
+            for _ in range(3):
+                before = time.monotonic_ns()
+                agent.sendall(b'{"execute":"guest-get-time"}\n')
+                reply = replies.readline()
+                after = time.monotonic_ns()
+                ticks = json.loads(reply)["return"]
+                samples.append((before - ticks, after - ticks))
     return min(samples, key=lambda sample: sample[1] - sample[0])
 
 

@@ -167,9 +167,10 @@ the checkout. The runner prints that revision, controller and module hashes,
 the packaged QEMU executable and its hash, and the loaded NVIDIA version.
 
 The first run requires distinct GPU UUIDs and checks overlap of paired CUDA,
-DMA, NVENC, and NVDEC commands. It estimates guest-to-host monotonic clock
-offsets before and after the run and checks overlap after accounting for the
-sample bounds. Command timing measures application execution. Both guests
+DMA, NVENC, and NVDEC commands. It bounds the offset from guest UTC to host monotonic time with guest-agent
+samples before and after the run. It starts repeated commands in each paired
+stage and counts overlap between command intervals after accounting for the
+clock sample bounds. Command timing measures application execution. Both guests
 check every value in a 1024-by-1024 FP32 matrix multiplication and every
 byte in a 64 MiB DMA round trip. The input depends on the guest and the word's
 offset. Both guests also run a
