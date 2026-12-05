@@ -103,7 +103,13 @@ static const char matmul_ptx[] =
 "    ret;\n"
 "}\n";
 
+#ifdef KAYFABE_H2_PROBE
+int main(int argc, char **argv) {
+    unsigned int seed = argc > 1 ? strtoul(argv[1], NULL, 10) : 0;
+#else
 int main(void) {
+    const unsigned int seed = 0;
+#endif
     void *h = dlopen("libcuda.so.1", 2);
     if (!h) h = dlopen("libcuda.so", 2);
     if (!h) { fprintf(stderr, "no libcuda\n"); return 1; }
@@ -132,7 +138,7 @@ int main(void) {
     float *A = malloc(bytes);
     float *B = malloc(bytes);
     float *C = calloc(1, bytes);
-    for (int i = 0; i < N*N; i++) { A[i] = (float)(i % 17) * 0.1f; B[i] = (float)(i % 13) * 0.2f; }
+    for (int i = 0; i < N*N; i++) { A[i] = (float)((i + seed) % 17) * 0.1f; B[i] = (float)((i + seed) % 13) * 0.2f; }
 
     CUdeviceptr dA, dB, dC;
     CHK(cuMemAlloc(&dA, bytes), 2, "alloc A");
@@ -148,6 +154,24 @@ int main(void) {
     CHK(cuCtxSynchronize(), 3, "sync");
     CHK(cuMemcpyDtoH(C, dC, bytes), 3, "DtoH C");
 
+#ifdef KAYFABE_H2_PROBE
+    for (int row = 0; row < N; row++) {
+        float expected[1024] = {0};
+        for (int k = 0; k < N; k++) {
+            float left = A[row * N + k];
+            for (int col = 0; col < N; col++)
+                expected[col] += left * B[k * N + col];
+        }
+        for (int col = 0; col < N; col++) {
+            float actual = C[row * N + col];
+            if (!isfinite(actual) || fabsf(actual - expected[col]) > 1e-2f) {
+                fprintf(stderr, "C[%d,%d]=%f expected %f\n", row, col, actual, expected[col]);
+                return 4;
+            }
+        }
+    }
+    printf("PASS: checked all 1024x1024 FP32 CUDA results (seed %u)\n", seed);
+#else
     /* Verify first row on CPU. */
     int bad = 0;
     for (int col = 0; col < N; col++) {
@@ -160,5 +184,6 @@ int main(void) {
     }
     if (bad) { fprintf(stderr, "VERIFY: %d/%d mismatches\n", bad, N); return 4; }
     printf("PASS: 1024x1024 fp32 matmul on GPU through nvkvm forwarder\n");
+#endif
     return 0;
 }

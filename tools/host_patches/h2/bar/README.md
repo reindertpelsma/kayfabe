@@ -146,8 +146,8 @@ Copy the two source files in [the benchmark probes](../../../../scripts/bench/pr
 to `/home/gputrial/trial` in each guest. Build them there with a C compiler.
 
 ```sh
-cc -O2 -o matmul matmul_test.c -ldl -lm
-cc -O2 -o big_memcpy big_memcpy_test.c -ldl -lm
+cc -O2 -DKAYFABE_H2_PROBE -o h2-matmul matmul_test.c -ldl -lm
+cc -O2 -DKAYFABE_H2_PROBE -o h2-big-memcpy big_memcpy_test.c -ldl -lm
 ```
 
 On the host, run `cargo build -p kf-qemu --bin kf-h2` from the
@@ -157,13 +157,22 @@ without supplementary groups. Then install the DKMS module as described below.
 Run both checks as root from this directory.
 
 ```sh
-python3 nvidia_pair.py --dkms /path/to/kf-h2
-python3 nvidia_pair.py --dkms --isolation /path/to/kf-h2
+revision=$(git rev-parse HEAD)
+python3 nvidia_pair.py --dkms --revision "$revision" /path/to/kf-h2
+python3 nvidia_pair.py --dkms --isolation --revision "$revision" /path/to/kf-h2
 ```
 
-The first run requires distinct GPU UUIDs and checks overlap between the guest
-workloads. Use synchronized guest clocks for the overlap check. Both guests
-run a 1024-by-1024 FP32 matmul probe, a byte-exact 64 MiB DMA round trip, and a
+Use the revision that staged the controller and module when running outside
+the checkout. The runner prints that revision, controller and module hashes,
+the packaged QEMU executable and its hash, and the loaded NVIDIA version.
+
+The first run requires distinct GPU UUIDs and checks overlap of paired CUDA,
+DMA, NVENC, and NVDEC commands. It estimates guest-to-host monotonic clock
+offsets before and after the run and checks overlap after accounting for the
+sample bounds. Command timing measures application execution. Both guests
+check every value in a 1024-by-1024 FP32 matrix multiplication and every
+byte in a 64 MiB DMA round trip. The input depends on the guest and the word's
+offset. Both guests also run a
 250-frame HEVC encode and decode. The video stream and the software and
 hardware frame hashes must match the native A2000 reference. The runner removes
 and recreates the second device during a checked CUDA loop in the first guest.
@@ -174,6 +183,18 @@ The isolation run uses the synthetic PCI identity with the live Kayfabe
 windows. Both guests write different markers at the same guest-visible
 PRAMIN, BAR1, and BAR2 addresses. Each guest must read its own values after
 both writes. The surviving guest repeats the read after peer teardown.
+
+On a native A2000 with the same driver and FFmpeg build, run
+`python3 workload_probe.py --native` to regenerate the reference hashes.
+The command prints the FFmpeg version and build options before the video
+checks. Keep its output with the guest results.
+
+Stop the VM and recreate its mediated device after a controller failure
+or a closed VFIO attachment. The pair runner watches the controller and
+stops the affected VM if the process exits unexpectedly. For normal teardown
+it verifies that QEMU has stopped before releasing the RAM or device. If
+Proxmox cannot confirm the stop, the runner preserves the backing for recovery.
+Guest-initiated reboot has no H2 device-reset path.
 
 ## Install on a Proxmox test host
 

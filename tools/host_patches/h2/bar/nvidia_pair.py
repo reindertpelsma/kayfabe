@@ -4,17 +4,23 @@
 
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
+import hashlib
 import json
 import os
 from pathlib import Path
 import pwd
+import shutil
 import socket
 import subprocess
 import tempfile
+import threading
 import time
 import uuid
 
-from exercise import MODULE, ROOT, boot_nvidia, expect_reply, guest, run, run_workloads, wait_for
+from exercise import (
+    MODULE, ROOT, boot_nvidia, detach_vm_args, expect_reply, guest, reap_controller,
+    remove_device, run, run_workloads, stop_trial_vm, wait_for,
+)
 
 GPU_VMS = ("9908", "9909")
 LOW_RAM = 2 << 30
@@ -34,41 +40,55 @@ def config_for(vmid):
     return identity.removeprefix("smbios1: uuid=").split(",")[0]
 
 
-def stop_vm(vmid):
-    if run("qm", "status", vmid).strip() == "status: stopped":
-        return
-    try:
-        run("qm", "shutdown", vmid, "--timeout", "25", timeout=32)
-    except (RuntimeError, subprocess.TimeoutExpired):
-        run("qm", "stop", vmid)
+def drain_controller_output(process):
+    for line in process.stdout:
+        print(line, end="", flush=True)
 
 
-def stop_controller(process):
-    try:
-        status = process.wait(timeout=10)
-    except subprocess.TimeoutExpired:
-        process.kill()
-        status = process.wait(timeout=10)
-    if status:
-        raise RuntimeError(f"H2 controller exited {status}")
+def watch_controller(stack, vmid, process):
+    stopping = threading.Event()
+    failures = []
+
+    def monitor():
+        while not stopping.wait(0.1):
+            status = process.poll()
+            if status is not None:
+                failures.append(f"VM {vmid} controller exited with status {status}")
+                try:
+                    run("qm", "stop", vmid)
+                except (RuntimeError, subprocess.TimeoutExpired) as error:
+                    failures.append(str(error))
+                return
+
+    def finish():
+        stopping.set()
+        thread.join()
+        if failures:
+            raise RuntimeError("\n".join(failures))
+
+    thread = threading.Thread(target=monitor, name=f"h2-watch-{vmid}")
+    thread.start()
+    stack.callback(finish)
 
 
-def detach(vmid, qemu_arg):
-    if f"args: {qemu_arg}" not in run("qm", "config", vmid).splitlines():
-        raise RuntimeError(f"VM {vmid}'s QEMU arguments changed during the test")
-    run("qm", "set", vmid, "--delete", "args")
+def release_vm(vmid, resources):
+    stop_trial_vm(vmid)
+    resources.close()
 
 
 def launch(stack, vmid, controller, user, create, *, isolation=False):
     vm_uuid = config_for(vmid)
+    resources = contextlib.ExitStack()
+    stack.callback(release_vm, vmid, resources)
     token = str(uuid.uuid4())
     device = Path("/sys/bus/mdev/devices", token)
     control = Path("/dev", f"{MODULE}-{token}")
+    resources.callback(remove_device, device)
     create.write_text(token)
-    stack.callback((device / "remove").write_text, "1")
     wait_for(control.exists, f"control device for {vmid}")
     os.chown(control, user.pw_uid, user.pw_gid)
-    directory = stack.enter_context(tempfile.TemporaryDirectory(prefix="h2-pair-ram-", dir="/dev/shm"))
+    directory = tempfile.mkdtemp(prefix="h2-pair-ram-", dir="/dev/shm")
+    resources.callback(shutil.rmtree, directory)
     os.chmod(directory, 0o711)
     backing = Path(directory, "guest-ram")
     backing.touch(mode=0o600, exist_ok=False)
@@ -80,18 +100,19 @@ def launch(stack, vmid, controller, user, create, *, isolation=False):
          str(backing), str(LOW_RAM)],
         user=user.pw_uid, group=user.pw_gid, extra_groups=[], stdout=subprocess.PIPE, text=True,
     )
-    stack.callback(stop_controller, process)
+    resources.callback(reap_controller, process)
     expect_reply(process, "serving 16777216 BAR0 register bytes")
+    threading.Thread(target=drain_controller_output, args=(process,), daemon=True).start()
     qemu_arg = (
         "-device pcie-root-port,id=h2root,chassis=12 "
         f"-device vfio-pci,sysfsdev={device},id=h2bar,bus=h2root "
         f"-object memory-backend-file,id=h2ram,mem-path={backing},size=4096M,share=on "
         "-machine memory-backend=h2ram,max-ram-below-4g=2G"
     )
+    resources.callback(detach_vm_args, vmid, qemu_arg)
     run("qm", "set", vmid, "--args", qemu_arg)
-    stack.callback(detach, vmid, qemu_arg)
-    stack.callback(stop_vm, vmid)
     run("qm", "start", vmid)
+    watch_controller(stack, vmid, process)
     qemu_pid = Path(f"/run/qemu-server/{vmid}.pid").read_text().strip()
     qemu = Path(f"/proc/{qemu_pid}/exe").resolve()
     if qemu != Path("/usr/bin/kvm").resolve():
@@ -131,8 +152,8 @@ import time
 
 end = time.monotonic() + 75
 while time.monotonic() < end:
-    for binary in ("matmul", "big_memcpy"):
-        subprocess.run(["timeout", "-k", "5", "30", "/home/gputrial/trial/" + binary] + (["65536"] if binary == "big_memcpy" else []), check=True)
+    for binary, args in (("h2-matmul", ["1"]), ("h2-big-memcpy", ["65536", "1"])):
+        subprocess.run(["timeout", "-k", "5", "30", "/home/gputrial/trial/" + binary, *args], check=True)
     print("iteration passed", flush=True)
 """
     proc = guest(first_vmid, "/usr/bin/bash", "-c",
@@ -161,12 +182,54 @@ while time.monotonic() < end:
           flush=True)
 
 
+def clock_offset(vmid):
+    samples = []
+    for _ in range(3):
+        before = time.monotonic_ns()
+        result = guest(vmid, "/usr/bin/python3", "-c", "import time; print(time.monotonic_ns())")
+        after = time.monotonic_ns()
+        ticks = int(result["out-data"])
+        samples.append((before - ticks, after - ticks))
+    return min(samples, key=lambda sample: sample[1] - sample[0])
+
+
+def check_concurrent():
+    calibration = {vmid: clock_offset(vmid) for vmid in GPU_VMS}
+    start = time.monotonic_ns() + 5_000_000_000
+    with ThreadPoolExecutor(max_workers=len(GPU_VMS)) as pool:
+        results = [
+            pool.submit(run_workloads, vmid, start - sum(calibration[vmid]) // 2)
+            for vmid in GPU_VMS
+        ]
+        stages = [result.result() for result in results]
+    for vmid in GPU_VMS:
+        before = calibration[vmid]
+        after = clock_offset(vmid)
+        calibration[vmid] = min(before[0], after[0]), max(before[1], after[1])
+        print(f"VM {vmid} guest-to-host monotonic offset bounds (ns): {calibration[vmid]}", flush=True)
+    for stage in ("cuda", "dma", "nvenc", "nvdec"):
+        latest_start = max(points[stage][0] + calibration[vmid][1]
+                           for vmid, points in zip(GPU_VMS, stages, strict=True))
+        earliest_end = min(points[stage][1] + calibration[vmid][0]
+                           for vmid, points in zip(GPU_VMS, stages, strict=True))
+        overlap = earliest_end - latest_start
+        if overlap <= 0:
+            raise RuntimeError(f"No measured {stage} command overlap within clock bounds")
+        print(f"PASS: {stage} command intervals overlapped by at least {overlap / 1e9:.3f}s", flush=True)
+
+
+def receipt(label, path):
+    with path.open("rb") as stream:
+        print(f"{label} sha256={hashlib.file_digest(stream, 'sha256').hexdigest()} path={path}", flush=True)
+
+
 def main():
     import argparse
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("controller", type=Path)
     parser.add_argument("--dkms", action="store_true")
+    parser.add_argument("--revision", required=True, help="Git revision of the staged controller and module sources")
     parser.add_argument("--isolation", action="store_true", help="check the live windows with a synthetic PCI ID")
     args = parser.parse_args()
     if os.getuid() != 0 or socket.gethostname().split(".")[0] != "pve01":
@@ -177,6 +240,16 @@ def main():
         parser.error("An H2 prototype instance is already present")
     for vmid in GPU_VMS:
         config_for(vmid)
+    disk = os.statvfs("/dev/shm")
+    if disk.f_bavail * disk.f_frsize < 8 << 30:
+        parser.error("The two test guests require 8 GiB free in /dev/shm")
+    driver = Path("/sys/module/nvidia/version").read_text().strip()
+    if driver != "595.91.07":
+        parser.error(f"Expected loaded NVIDIA driver 595.91.07, got {driver}")
+    print(f"Kayfabe source revision: {args.revision}; kernel: {os.uname().release}; NVIDIA: {driver}", flush=True)
+    print(run("dpkg-query", "-W", "pve-qemu-kvm").strip(), flush=True)
+    receipt("controller", args.controller)
+    receipt("QEMU", Path("/usr/bin/kvm").resolve())
     user = pwd.getpwnam("pve-nvgpu-trial")
     module = Path(__file__).resolve().parent / f"{MODULE}.ko"
     with contextlib.ExitStack() as stack:
@@ -184,6 +257,9 @@ def main():
         run("modprobe", "vfio_iommu_type1")
         run(*(["modprobe", MODULE] if args.dkms else ["insmod", str(module)]), "register_bytes=16777216")
         stack.callback(run, "rmmod", MODULE)
+        if args.dkms:
+            module = Path(run("modinfo", "-n", MODULE).strip())
+        receipt("DKMS module" if args.dkms else "module", module)
         create, = Path("/sys/devices", MODULE, "mdev_supported_types").glob("*/create")
         first = stack.enter_context(contextlib.ExitStack())
         second = stack.enter_context(contextlib.ExitStack())
@@ -194,13 +270,7 @@ def main():
             return
         if not first_uuid or not second_uuid or first_uuid == second_uuid:
             raise RuntimeError("Expected independent NVIDIA GPU UUIDs for the two guests")
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            results = [pool.submit(run_workloads, vmid) for vmid in GPU_VMS]
-            (first_start, first_end), (second_start, second_end) = [result.result() for result in results]
-        overlap = min(first_end, second_end) - max(first_start, second_start)
-        if overlap <= 0:
-            raise RuntimeError("The two guest workload intervals did not overlap")
-        print(f"PASS: two H2 guests completed A2000 workloads with {overlap / 1e9:.2f}s overlap", flush=True)
+        check_concurrent()
 
         def restart():
             second.close()

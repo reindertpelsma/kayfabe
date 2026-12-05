@@ -12,6 +12,7 @@ from pathlib import Path
 import pwd
 import re
 import select
+import shutil
 import signal
 import socket
 import subprocess
@@ -325,6 +326,10 @@ for command in (
     result = subprocess.run(command)
     if result.returncode:
         fail(result.returncode)
+version = subprocess.check_output(["cat", "/sys/module/nvidia/version"], text=True).strip()
+print(f"Loaded NVIDIA version: {version}")
+if version != "595.91.07":
+    fail(1)
 result = subprocess.run(["timeout", "-k", "3", "18", "nvidia-smi", "-L"],
                         capture_output=True, text=True)
 print(result.stdout, end="")
@@ -339,9 +344,9 @@ print("PASS: stock NVIDIA guest driver initialized the H2 A2000")
     return device.partition("UUID: ")[2].removesuffix(")")
 
 
-def run_workloads(vmid):
+def run_workloads(vmid, start=0):
     script = (ROOT / "workload_probe.py").read_text()
-    process = guest(vmid, "/usr/bin/python3", "-u", "-", script=script, async_=True)
+    process = guest(vmid, "/usr/bin/python3", "-u", "-", vmid, str(start), script=script, async_=True)
     status = {}
 
     def exited():
@@ -353,10 +358,60 @@ def run_workloads(vmid):
     print(f"VM {vmid} workloads:\n{output}", end="", flush=True)
     if status.get("exitcode") != 0:
         raise RuntimeError(f"GPU workload VM {vmid} failed: {status}")
-    prefix = "Workload interval (UTC ns): "
-    interval, = [line.removeprefix(prefix) for line in output.splitlines() if line.startswith(prefix)]
-    start, end = map(int, interval.split())
-    return start, end
+    print(status.get("err-data", ""), end="", file=sys.stderr, flush=True)
+    intervals = {}
+    prefix = "Workload stage: "
+    for line in output.splitlines():
+        if line.startswith(prefix):
+            stage, start, end = line.removeprefix(prefix).split()
+            intervals[stage] = (int(start), int(end))
+    return intervals
+
+
+def stop_trial_vm(vmid):
+    try:
+        if run("qm", "status", vmid).strip() == "status: stopped":
+            return
+    except (RuntimeError, subprocess.TimeoutExpired):
+        pass
+    try:
+        run("qm", "shutdown", vmid, "--timeout", "25", timeout=32)
+    except (RuntimeError, subprocess.TimeoutExpired):
+        run("qm", "stop", vmid)
+    if run("qm", "status", vmid).strip() != "status: stopped":
+        raise RuntimeError(f"VM {vmid} is still running; preserving its backing resources")
+
+
+def detach_vm_args(vmid, qemu_arg):
+    arguments = [line for line in run("qm", "config", vmid).splitlines()
+                 if line.startswith("args:")]
+    if arguments:
+        if arguments != [f"args: {qemu_arg}"]:
+            raise RuntimeError(f"VM {vmid}'s QEMU arguments changed during the test")
+        run("qm", "set", vmid, "--delete", "args")
+
+
+def remove_device(device):
+    if device.exists():
+        (device / "remove").write_text("1")
+
+
+def reap_controller(process):
+    try:
+        status = process.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        status = process.wait(timeout=10)
+    if status:
+        raise RuntimeError(f"H2 controller exited {status}")
+
+
+def kernel_events(since):
+    command = ("journalctl", "-k", "--since", since, "--grep", MODULE, "--no-pager")
+    events = subprocess.run(command, capture_output=True, text=True, check=False)
+    if events.returncode not in (0, 1) or events.stderr:
+        raise RuntimeError(f"{command}: {events.stderr}")
+    return events.stdout
 
 
 def main():
@@ -422,7 +477,6 @@ def main():
             " -machine memory-backend=h2ram"
         )
     registers = None
-    registers_exit = None
     ram_directory = None
     ram_args = []
     installed = False
@@ -434,9 +488,9 @@ def main():
             if "machine: q35" not in config or "memory: 4096" not in config:
                 raise RuntimeError("Expected the trial Q35 guest with 4096 MiB")
             memory, = [line.removeprefix("memory: ") for line in config if line.startswith("memory: ")]
-            ram_directory = tempfile.TemporaryDirectory(prefix="kayfabe-h2-ram-", dir="/dev/shm")
-            os.chmod(ram_directory.name, 0o711)
-            backing = Path(ram_directory.name, "guest-ram")
+            ram_directory = tempfile.mkdtemp(prefix="kayfabe-h2-ram-", dir="/dev/shm")
+            os.chmod(ram_directory, 0o711)
+            backing = Path(ram_directory, "guest-ram")
             backing.touch(mode=0o600, exist_ok=False)
             os.truncate(backing, int(memory) * (1 << 20))
             os.chown(backing, user.pw_uid, user.pw_gid)
@@ -478,8 +532,8 @@ def main():
                 stdout=subprocess.PIPE, text=True,
             )
             expect_reply(registers, "serving 16777216 BAR0 register bytes")
-        run("qm", "set", vmid, "--args", qemu_arg)
         configured = True
+        run("qm", "set", vmid, "--args", qemu_arg)
         started = True
         run("qm", "start", vmid)
         qemu_pid = Path(f"/run/qemu-server/{vmid}.pid").read_text().strip()
@@ -531,33 +585,23 @@ def main():
         else:
             exercise(vmid, user, control)
     finally:
-        if started and run("qm", "status", vmid).strip() != "status: stopped":
-            try:
-                run("qm", "shutdown", vmid, "--timeout", "25", timeout=32)
-            except (RuntimeError, subprocess.TimeoutExpired):
-                run("qm", "stop", vmid)
-        if registers is not None:
-            try:
-                registers_exit = registers.wait(timeout=8)
-            except subprocess.TimeoutExpired:
-                registers.kill()
-                registers_exit = registers.wait(timeout=8)
-        if configured:
-            if f"args: {qemu_arg}" not in run("qm", "config", vmid).splitlines():
-                raise RuntimeError("Trial QEMU argument changed during the test")
-            run("qm", "set", vmid, "--delete", "args")
-        if device.exists():
-            (device / "remove").write_text("1")
-        if installed:
-            run("rmmod", MODULE)
-        if ram_directory is not None:
-            ram_directory.cleanup()
-        if installed:
-            events = run("journalctl", "-k", "--since", since, "--grep", MODULE, "--no-pager")
-            print(events, end="", flush=True)
+        if started:
+            stop_trial_vm(vmid)
+        # Keep independent cleanup steps running when another step fails.
+        with contextlib.ExitStack() as cleanup:
+            if ram_directory is not None:
+                cleanup.callback(shutil.rmtree, ram_directory)
+            if installed:
+                cleanup.callback(run, "rmmod", MODULE)
+            cleanup.callback(remove_device, device)
+            if configured:
+                cleanup.callback(detach_vm_args, vmid, qemu_arg)
+            if registers is not None:
+                cleanup.callback(reap_controller, registers)
+
+    events = kernel_events(since)
+    print(events, end="", flush=True)
     if args.register_probe:
-        if registers_exit != 0:
-            raise RuntimeError(f"BAR0 controller exited with status {registers_exit}")
         return
     if args.irq:
         return

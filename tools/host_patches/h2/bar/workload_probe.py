@@ -5,6 +5,7 @@
 import hashlib
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -15,23 +16,35 @@ REFERENCE = {
 }
 
 
-def run(*command, cwd=None):
+def run(stage, *command, cwd=None):
     print("Running", *command, flush=True)
+    started = time.monotonic_ns()
     subprocess.run(["timeout", "-k", "5", "60", *command], cwd=cwd, check=True)
+    print(f"Workload stage: {stage} {started} {time.monotonic_ns()}", flush=True)
 
 
-def main():
-    started = time.time_ns()
-    run("./matmul", cwd="/home/gputrial/trial")
-    run("./big_memcpy", "65536", cwd="/home/gputrial/trial")
+def wait_for_stage(start, stage):
+    if start:
+        time.sleep(max(0, (start + stage * 15_000_000_000 - time.monotonic_ns()) / 1e9))
+
+
+def main(seed, start, native):
+    if not native:
+        wait_for_stage(start, 0)
+        run("cuda", "./h2-matmul", seed, cwd="/home/gputrial/trial")
+        wait_for_stage(start, 1)
+        run("dma", "./h2-big-memcpy", "65536", seed, cwd="/home/gputrial/trial")
+    print(subprocess.check_output(["ffmpeg", "-version"], text=True), end="", flush=True)
     ffmpeg = ("ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-n")
     with tempfile.TemporaryDirectory(prefix="kayfabe-h2-workload-") as output:
-        run(*ffmpeg, "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=60",
+        wait_for_stage(start, 2)
+        run("nvenc", *ffmpeg, "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=60",
             "-frames:v", "250", "-pix_fmt", "yuv420p", "-c:v", "hevc_nvenc",
             "-f", "hevc", "trial.hevc", cwd=output)
-        run(*ffmpeg, "-threads", "2", "-i", "trial.hevc",
+        run("cpu-decode", *ffmpeg, "-threads", "2", "-i", "trial.hevc",
             "-f", "framemd5", "trial.framemd5", cwd=output)
-        run(*ffmpeg, "-hwaccel", "cuda", "-hwaccel_output_format", "cuda",
+        wait_for_stage(start, 3)
+        run("nvdec", *ffmpeg, "-hwaccel", "cuda", "-hwaccel_output_format", "cuda",
             "-i", "trial.hevc", "-vf", "hwdownload,format=nv12", "-f", "framemd5",
             "trial.nvdec.framemd5", cwd=output)
         for filename, expected in REFERENCE.items():
@@ -39,13 +52,14 @@ def main():
             print(digest, filename, flush=True)
             if digest != expected:
                 raise RuntimeError(f"{filename} differs from the native A2000 control")
-    print("PASS: A2000 CUDA, exact DMA, NVENC and NVDEC match the native checks", flush=True)
-    print(f"Workload interval (UTC ns): {started} {time.time_ns()}", flush=True)
+    print("PASS: workload output matches the native checks", flush=True)
 
 
 if __name__ == "__main__":
     try:
-        main()
+        native = sys.argv[1:] == ["--native"]
+        seed, start = (sys.argv[1:] or ["1", "0"]) if not native else ("0", "0")
+        main(seed, int(start), native)
     except subprocess.CalledProcessError:
         log = subprocess.run(["dmesg"], capture_output=True, text=True, check=True)
         for line in log.stdout.splitlines():

@@ -166,6 +166,7 @@ struct h2_bar {
 	struct h2_gpu_view __rcu *timer_view;
 	struct h2_window __rcu *windows[H2_WINDOWS];
 	bool windows_sealed;
+	bool vfio_open;
 	struct address_space *control_mapping;
 	dma_addr_t dma_iova;
 	atomic64_t faults;
@@ -1008,7 +1009,9 @@ static long h2_control_ioctl(struct file *file, unsigned int cmd,
 		ret = -ENODEV;
 	} else if (cmd == H2_MAP_GPU_PAGE) {
 		ret = h2_map_gpu_page(bar, iova);
-	} else if (rcu_access_pointer(bar->dma_page)) {
+	} else if (!bar->vfio_open) {
+		ret = -ENODEV;
+	} else if (register_bytes || rcu_access_pointer(bar->dma_page)) {
 		ret = -EBUSY;
 	} else {
 		ret = vfio_pin_pages(&bar->vdev, iova, 1, IOMMU_READ | IOMMU_WRITE,
@@ -1290,6 +1293,8 @@ static ssize_t h2_read(struct vfio_device *vdev, char __user *buf,
 		return count;
 	}
 
+	if (*pos < 0 || *pos >= sizeof(bar->config))
+		return -EINVAL;
 	mutex_lock(&bar->config_lock);
 	ret = simple_read_from_buffer(buf, count, pos, bar->config,
 				      sizeof(bar->config));
@@ -1392,6 +1397,8 @@ static void h2_vfio_close(struct vfio_device *vdev)
 	h2_register_stop(bar);
 	h2_clear_irqs(bar);
 	h2_clear_irq_sources(bar);
+	h2_revoke_dma(bar);
+	bar->vfio_open = false;
 	mutex_unlock(&bar->control_lock);
 }
 
@@ -1518,11 +1525,17 @@ static int h2_sparse_pramin(struct vfio_region_info *info, struct vfio_info_cap 
 static int h2_vfio_open(struct vfio_device *vdev)
 {
 	struct h2_bar *bar = to_h2_bar(vdev);
+	int ret = 0;
 
 	mutex_lock(&bar->control_lock);
-	bar->windows_sealed = true;
+	if (bar->removed || (register_bytes && (!bar->register_ready || bar->windows_sealed))) {
+		ret = -ENODEV;
+	} else {
+		bar->windows_sealed = true;
+		bar->vfio_open = true;
+	}
 	mutex_unlock(&bar->control_lock);
-	return 0;
+	return ret;
 }
 
 static int h2_region_info(struct vfio_device *vdev,

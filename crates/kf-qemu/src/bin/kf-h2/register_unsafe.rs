@@ -5,12 +5,22 @@ use std::fs::OpenOptions;
 use std::io::Read;
 use std::os::fd::{AsFd, AsRawFd};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use kf_linux_raw::{Backing, CachePolicy, CharDevice, HostPageSize, HostProt, MappedRegion, ioctl};
 use kf_qemu::{
     device::Device,
     raw_unsafe::{BackendFd, RawRegion},
 };
+
+type ServiceLoop = (&'static str, fn(&Device));
+
+const SERVICE_LOOPS: [ServiceLoop; 4] = [
+    ("kf3-drainer", Device::drainer_loop),
+    ("kf3-worker0", Device::worker_loop),
+    ("kf3-worker1", Device::worker_loop),
+    ("kf3-vamgr", Device::va_loop),
+];
 
 pub(super) fn serve(
     device: Device,
@@ -55,27 +65,33 @@ pub(super) fn serve(
             .copy_from_slice(&u32::try_from(device.mem.port.regs().trigger)?.to_ne_bytes());
     }
     let rules = device.h2_firmware_writebacks();
-    setup[4..8].copy_from_slice(&u32::try_from(rules.len())?.to_ne_bytes());
-    for ((offset, preserve, fixed), slot) in rules.into_iter().zip(setup[16..].chunks_exact_mut(12))
-    {
+    let (slots, _) = setup[16..].as_chunks_mut::<12>();
+    if rules.len() > slots.len() {
+        return Err("Too many H2 firmware writeback rules".into());
+    }
+    let count = u32::try_from(rules.len())?;
+    for ((offset, preserve, fixed), slot) in rules.into_iter().zip(slots) {
         slot[..4].copy_from_slice(&offset.to_ne_bytes());
         slot[4..8].copy_from_slice(&preserve.to_ne_bytes());
         slot[8..].copy_from_slice(&fixed.to_ne_bytes());
     }
+    setup[4..8].copy_from_slice(&count.to_ne_bytes());
     kf_qemu::failclosed::install();
+    let stopping = AtomicBool::new(false);
     std::thread::scope(|scope| {
-        let result = (|| {
-            let loops: [(&str, fn(&Device)); 4] = [
-                ("h2-drainer", Device::drainer_loop),
-                ("h2-worker-0", Device::worker_loop),
-                ("h2-worker-1", Device::worker_loop),
-                ("h2-vamgr", Device::va_loop),
-            ];
-            for (name, run) in loops {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            for (name, run) in SERVICE_LOOPS {
                 let device = &device;
+                let stopping = &stopping;
                 std::thread::Builder::new()
                     .name(name.to_owned())
-                    .spawn_scoped(scope, move || run(device))?;
+                    .spawn_scoped(scope, move || {
+                        run(device);
+                        if !stopping.load(Ordering::Acquire) {
+                            eprintln!("H2 service thread {name} exited unexpectedly");
+                            std::process::abort();
+                        }
+                    })?;
             }
             control.ioctl(ioctl::write(b'K', 0x23, setup.len())?, &mut setup, &mut [])?;
             println!("serving {bytes} BAR0 register bytes");
@@ -84,7 +100,12 @@ pub(super) fn serve(
                 &control,
                 std::fs::File::from(control.as_fd().try_clone_to_owned()?),
             )
-        })();
+        }));
+        let Ok(result) = result else {
+            eprintln!("H2 register service panicked");
+            std::process::abort();
+        };
+        stopping.store(true, Ordering::Release);
         device.stop();
         result
     })
@@ -237,6 +258,18 @@ fn forward_writes(
         device.bar0_write(offset, value, width);
         if record[16..] != [0; 8] {
             control.ioctl(ack, &mut record[16..], &mut [])?;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SERVICE_LOOPS;
+
+    #[test]
+    fn every_h2_service_loop_uses_a_fail_closed_thread_name() {
+        for (name, _) in SERVICE_LOOPS {
+            assert!(kf_qemu::failclosed::is_service_thread(Some(name)), "{name}");
         }
     }
 }
