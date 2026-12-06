@@ -454,6 +454,33 @@ impl DevAccess {
 }
 
 impl CharDevice {
+    /// Ask the H2 experiment to mirror the first page of this bounded device view.
+    ///
+    /// The H2 kernel module checks the source VMA and revokes the alias through
+    /// an MMU notifier before the source VMA disappears.
+    ///
+    /// # Errors
+    /// The mapped view is shorter than a host page, or the kernel refuses the
+    /// H2 ioctl.
+    pub fn mirror_h2_bar_page(&self, view: &crate::VolatileRegion) -> Result<(), RawError> {
+        let span = view.host_span();
+        let len = crate::HostPageSize::query().bytes();
+        if view.len_bytes() < len {
+            return Err(RawError::OutOfRange {
+                offset: 0,
+                len,
+                object_len: view.len_bytes(),
+            });
+        }
+        // SAFETY: the view's borrow bounds at least one page for this ioctl.
+        // The H2 module tracks and revokes the alias before the mapping is released.
+        let address = unsafe { span.as_ptr() } as u64;
+        let mut arg = address.to_ne_bytes();
+        let request = crate::ioctl::write(b'K', 0x21, arg.len())?;
+        self.ioctl(request, &mut arg, &mut [])?;
+        Ok(())
+    }
+
     /// Open `name` relative to `dir`, `O_RDWR | O_CLOEXEC`.
     ///
     /// `O_CLOEXEC` is not optional (§11 item 4): a device descriptor that survives an

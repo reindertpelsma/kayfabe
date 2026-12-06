@@ -1611,6 +1611,58 @@ impl Device {
         self.prof.bar0_handler.add(ns);
     }
 
+    /// Describe Ampere firmware writes that determine immediate readback.
+    /// Each row contains the BAR0 offset, preserved input bits and fixed output bits.
+    #[must_use]
+    pub fn h2_firmware_writebacks(&self) -> Vec<(u32, u32, u32)> {
+        use kf_arch::gsp::GspReg;
+        if self.family != kf_chip::Family::Ampere {
+            return Vec::new();
+        }
+        [
+            GspReg::GspFalconDmatrfcmd,
+            GspReg::Sec2FalconDmatrfcmd,
+            GspReg::GspRiscvBcrCtrl,
+        ]
+        .into_iter()
+        .filter_map(|reg| {
+            let (0, offset) = self.store_model.at(reg)? else {
+                return None;
+            };
+            let fixed = self.store_model.answer_on_store(reg, 0)?;
+            let ones = self.store_model.answer_on_store(reg, u64::from(u32::MAX))?;
+            Some((
+                u32::try_from(offset).ok()?,
+                u32::try_from(ones & !fixed).ok()?,
+                u32::try_from(fixed).ok()?,
+            ))
+        })
+        .collect()
+    }
+
+    /// Return the Ampere GSP Falcon control offset and its start and halt bits for H2.
+    #[must_use]
+    pub fn h2_falcon_completion(&self) -> Option<(u32, u32, u32)> {
+        use kf_arch::gsp::{GspObservation, GspReg};
+        if self.family != kf_chip::Family::Ampere {
+            return None;
+        }
+        let (0, offset) = self.store_model.at(GspReg::GspFalconCpuctl)? else {
+            return None;
+        };
+        let start = (0..32)
+            .map(|bit| 1u32 << bit)
+            .find(|mask| self.store_model.is_startcpu(u64::from(*mask)))?;
+        let halted = self
+            .store_model
+            .encode(GspReg::GspFalconCpuctl, &GspObservation::default())?;
+        Some((
+            u32::try_from(offset).ok()?,
+            start,
+            u32::try_from(halted).ok()?,
+        ))
+    }
+
     /// A human name for a BAR0 offset, for the `PROF` census.
     #[must_use]
     pub fn reg_name(&self, off: u64) -> &'static str {
