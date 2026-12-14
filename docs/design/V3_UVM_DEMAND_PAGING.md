@@ -1,5 +1,30 @@
 # V3_UVM_DEMAND_PAGING — managed memory and HMM in a kf3 guest
 
+### Repeated CPU readback on an RTX 3080
+
+With NVIDIA 595.91.07 and CUDA 13.2, a single prefetch to the GPU
+allowed one complete fill and CPU readback. The second fill failed
+with CUDA error 719 and host Xid 31. This occurred on KF3 and the
+experimental H2 build based on [PR #620](https://github.com/reindertpelsma/kayfabe/pull/620).
+
+The [residency probe](../../tools/cuda_residency.c) checks every byte.
+Build it in a disposable Linux guest with the CUDA 13 toolkit.
+
+```sh
+cc -O2 -I/usr/local/cuda/include tools/cuda_residency.c -L/usr/local/cuda/lib64 -lcudart -o residency
+./residency device 16 4
+./residency each 16 500
+./residency each 64 100
+./residency both 16 500
+```
+
+Two guests per backend each completed the last three commands.
+That gives 2,200 verified managed writes per backend. The host logged
+four `pool_alloc.c:605` assertions in each paired run. Their cause is unknown.
+The `each` mode prefetches before every GPU write. The `both` mode also
+prefetches before each CPU read. Neither demonstrates demand paging.
+The failing control used `once 16 4` in a separate run.
+
 **STATUS: RESEARCH, 2026-09-28. ⇒ b3 HOST-ONLY PROOF DONE 2026-09-30 — see
 `V3_UVM_B3_IMPLEMENTATION.md` §0 and `traces/v3_uvm_b3/`.** No production implementation. **Owner
 decision: b3 patched host nvidia-uvm is selected; full ordinary host CUDA must coexist.** A
